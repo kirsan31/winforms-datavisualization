@@ -4,8 +4,8 @@
 
 
 //
-//  Purpose:	Step Line chart uses two line segments (horizontal 
-//              and vertical) to connect data points. Markers and 
+//  Purpose:	Step Line chart uses two line segments (horizontal
+//              and vertical) to connect data points. Markers and
 //              labels drawing code is inherited from the Line chart.
 //
 
@@ -17,9 +17,9 @@ using System.Drawing.Drawing2D;
 namespace System.Windows.Forms.DataVisualization.Charting.ChartTypes;
 
 /// <summary>
-/// StepLine class extends its base class LineChart by changing how two 
-/// neighboring data points are connected with a line. Step Line chart 
-/// uses two line segments (horizontal and vertical) to connect data 
+/// StepLine class extends its base class LineChart by changing how two
+/// neighboring data points are connected with a line. Step Line chart
+/// uses two line segments (horizontal and vertical) to connect data
 /// points. Markers and labels drawing code is inherited from the Line chart.
 /// </summary>
 internal class StepLineChart : LineChart
@@ -124,7 +124,10 @@ internal class StepLineChart : LineChart
             try
             {
                 path.AddLine(point1, point2);
-                path.Widen(pen);
+                if (!point1.Equals(point2))
+                {
+                    path.Widen(pen);
+                }
             }
             catch (OutOfMemoryException)
             {
