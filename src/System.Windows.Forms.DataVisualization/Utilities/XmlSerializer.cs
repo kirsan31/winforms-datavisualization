@@ -35,7 +35,6 @@
 
 using System.Collections;
 using System.Collections.Generic;
-using System.Collections.Specialized;
 using System.ComponentModel;
 using System.Diagnostics.CodeAnalysis;
 using System.Drawing;
@@ -44,7 +43,6 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
-using System.Security;
 using System.Text;
 using System.Xml;
 
@@ -169,11 +167,6 @@ internal abstract class SerializerBase
     /// </summary>
     protected static StringComparer hashCodeProvider = StringComparer.OrdinalIgnoreCase;
 
-    /// <summary>
-    /// Contains chart specific converters
-    /// </summary>
-    private readonly HybridDictionary _converterDict = [];
-
     #endregion Fields
 
     #region Public properties
@@ -265,126 +258,95 @@ internal abstract class SerializerBase
             return;
         }
 
-        // Retrieve properties list of the object
-        PropertyInfo[] properties = objectToReset.GetType().GetProperties();
-        if (properties != null)
+        // Retrieve cached properties metadata of the object
+        TypeSerializationInfo typeInfo = SerializerMetadataCache.GetTypeInfo(objectToReset.GetType());
+        bool isRoot = parent is null;
+        foreach (PropertySerializationInfo prop in typeInfo.Properties)
         {
-            // Loop through all properties and reset public properties
-            foreach (PropertyInfo pi in properties)
+            // Hidden property
+            if (prop.IsHidden)
             {
-                // Get property descriptor
-                PropertyDescriptor pd = TypeDescriptor.GetProperties(objectToReset)[pi.Name];
+                continue;
+            }
 
-                // Check XmlFormatSerializerStyle attribute
-                if (pd != null)
+            // Check if this property should be reset
+            bool resetProperty = IsSerializableContent(prop.Name, typeInfo.TypeName);
+
+            // Skip inherited properties from the root object
+            if (isRoot && prop.IsChartBasePropertyForRoot)
+            {
+                continue;
+            }
+
+            // Reset list
+            if (prop.IsList)
+            {
+                if (resetProperty)
                 {
-                    SerializationVisibilityAttribute styleAttribute = (SerializationVisibilityAttribute)pd.Attributes[typeof(SerializationVisibilityAttribute)];
-                    if (styleAttribute != null)
+                    // Check if collection has "Reset" method
+                    if (!prop.TryInvokeReset(objectToReset))
                     {
-                        // Hidden property
-                        if (styleAttribute.Visibility == SerializationVisibility.Hidden)
-                        {
-                            continue;
-                        }
+                        // Reset list by clearing all the items
+                        ((IList)prop.GetValue(objectToReset)).Clear();
                     }
                 }
+                else
+                {
+                    // Reset objects of the list
+                    foreach (object listObject in (IList)prop.GetValue(objectToReset))
+                    {
+                        ResetObjectProperties(listObject, objectToReset, GetObjectName(listObject));
+                    }
+                }
+            }
 
-                // Check if this property should be reset
-                bool resetProperty = IsSerializableContent(pi.Name, objectToReset);
-
-                // Skip inherited properties from the root object
-                if (IsChartBaseProperty(objectToReset, parent, pi))
+            // Reset public properties with Get and Set methods
+            else if (prop.CanRead && prop.CanWrite)
+            {
+                // Skip indexes
+                if (prop.IsItemName)
                 {
                     continue;
                 }
 
-                // Reset list
-                if (pi.CanRead && pi.PropertyType.GetInterface("IList", true) != null)
+                // Skip Names
+                if (prop.IsNameProperty)
                 {
-                    if (resetProperty)
-                    {
-                        // Check if collection has "Reset" method
-                        bool resetComplete = false;
-                        MethodInfo mi = objectToReset.GetType().GetMethod("Reset" + pi.Name, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-                        if (mi != null)
-                        {
-                            mi.Invoke(objectToReset, null);
-                            resetComplete = true;
-                        }
+                    continue;
+                }
 
-                        // Reset list by clearing all the items
-                        if (!resetComplete)
-                        {
-                            ((IList)pi.GetValue(objectToReset, null)).Clear();
-                        }
-                    }
-                    else
+                // Reset inner properties
+                if (prop.ShouldSerializeAsAttribute)
+                {
+                    if (resetProperty && prop.PropertyDescriptor is not null)
                     {
-                        // Reset objects of the list
-                        foreach (object listObject in (IList)pi.GetValue(objectToReset, null))
+                        if (prop.HasDefaultValue)
                         {
-                            ResetObjectProperties(listObject, objectToReset, GetObjectName(listObject));
+                            // Get property object
+                            object objectProperty = prop.GetValue(objectToReset);
+                            if (objectProperty is null)
+                            {
+                                if (prop.DefaultValue is not null)
+                                {
+                                    prop.PropertyDescriptor.SetValue(objectToReset, prop.DefaultValue);
+                                }
+                            }
+                            else if (!objectProperty.Equals(prop.DefaultValue))
+                            {
+                                prop.PropertyDescriptor.SetValue(objectToReset, prop.DefaultValue);
+                            }
+                        }
+                        else
+                        {
+                            // Check if property has "Reset" method
+                            prop.TryInvokeReset(objectToReset);
                         }
                     }
                 }
-
-                // Reset public properties with Get and Set methods
-                else if (pi.CanRead && pi.CanWrite)
+                else
                 {
-                    // Skip indexes
-                    if (pi.Name == "Item")
-                    {
-                        continue;
-                    }
-
-                    // Skip Names
-                    if (pi.Name == "Name")
-                    {
-                        continue;
-                    }
-
-                    // Reset inner properies
-                    if (ShouldSerializeAsAttribute(pi, objectToReset))
-                    {
-                        if (resetProperty)
-                        {
-                            // Reset the property using property descriptor
-
-                            if (pd != null)
-                            {
-                                // Get property object
-                                object objectProperty = pi.GetValue(objectToReset, null);
-
-                                // Get default value of the property
-                                DefaultValueAttribute defValueAttribute = (DefaultValueAttribute)pd.Attributes[typeof(DefaultValueAttribute)];
-                                if (defValueAttribute != null)
-                                {
-                                    if (objectProperty == null)
-                                    {
-                                        if (defValueAttribute.Value != null)
-                                        {
-                                            pd.SetValue(objectToReset, defValueAttribute.Value);
-                                        }
-                                    }
-                                    else if (!objectProperty.Equals(defValueAttribute.Value))
-                                    {
-                                        pd.SetValue(objectToReset, defValueAttribute.Value);
-                                    }
-                                }
-                                else
-                                {
-                                    // Check if property has "Reset" method
-                                    MethodInfo mi = objectToReset.GetType().GetMethod("Reset" + pi.Name, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-                                    mi?.Invoke(objectToReset, null);
-                                }
-                            }
-                        }
-                    }
-                    else
-                    {
-                        // Reset inner object
-                        ResetObjectProperties(pi.GetValue(objectToReset, null), objectToReset, pi.Name);
-                    }
+                    // Reset inner object
+                    ResetObjectProperties(prop.GetValue(objectToReset), objectToReset, prop.Name);
                 }
             }
         }
@@ -624,7 +586,7 @@ internal abstract class SerializerBase
     /// <returns>Name of the object class (without namespace).</returns>
     internal static string GetObjectName(object obj)
     {
-        return obj.GetType().Name;
+        return SerializerMetadataCache.GetTypeInfo(obj.GetType()).TypeName;
     }
 
     /// <summary>
@@ -639,32 +601,23 @@ internal abstract class SerializerBase
     internal static object GetListNewItem(IList list, string itemTypeName, ref string itemName, ref bool reusedObject)
     {
         // Get type of item in collection
-        Type itemType = null;
-        if (itemTypeName.Length > 0)
-        {
-            itemType = Type.GetType(typeof(Chart).Namespace + "." + itemTypeName, false, true);
-        }
+        Type itemType = SerializerMetadataCache.ResolveChartTypeByName(itemTypeName);
 
         reusedObject = false;
-        PropertyInfo pi = list.GetType().GetProperty("Item", itemType, [typeof(string)]);
-        MethodInfo mi = list.GetType().GetMethod("IndexOf", [typeof(string)]);
+        ListItemAccessor accessor = SerializerMetadataCache.GetListItemAccessor(list.GetType(), itemType);
+        PropertyInfo pi = accessor.StringIndexer;
         if (pi is not null)
         {
             // Try to get object by name using the indexer
             if (itemName?.Length > 0)
             {
                 bool itemChecked = false;
-                if (mi is not null)
+                if (accessor.StringIndexOf is not null)
                 {
                     try
                     {
-                        int index = -1;
-                        object oindex = mi.Invoke(list, [itemName]);
-                        if (oindex is int indV)
-                        {
-                            index = indV;
-                            itemChecked = true;
-                        }
+                        int index = accessor.StringIndexOf(list, itemName);
+                        itemChecked = true;
 
                         if (index != -1)
                         {
@@ -672,7 +625,7 @@ internal abstract class SerializerBase
                             if (objByName is not null)
                             {
                                 // If we are in named list and have existing element with same name - we not need to erase those names on depended elements while removing.
-                                var chartNC = list as INameController;
+                                INameController chartNC = list as INameController;
                                 if (chartNC is not null)
                                     chartNC.IsColectionEditing = true;
 
@@ -727,7 +680,7 @@ internal abstract class SerializerBase
                     if (objByName is not null)
                     {
                         // If we are in named list and have existing element with same name - we not need to erase those names on depended elements while removing.
-                        var chartNC = list as INameController;
+                        INameController chartNC = list as INameController;
                         if (chartNC is not null)
                             chartNC.IsColectionEditing = true;
 
@@ -755,53 +708,28 @@ internal abstract class SerializerBase
             }
         }
 
-        ConstructorInfo ci;
-        // Get the constructor of the type returned by indexer
-        if (itemType is not null)
+        if (accessor.Factory is null)
         {
-            ci = itemType.GetConstructor(Type.EmptyTypes);
-        }
-        else
-        {
-            ci = pi.PropertyType.GetConstructor(Type.EmptyTypes);
+            Type targetType = accessor.TargetItemType ?? pi?.PropertyType;
+            throw new InvalidOperationException(SR.ExceptionChartSerializerDefaultConstructorUndefined(targetType?.ToString() ?? string.Empty));
         }
 
-        if (ci is null)
-        {
-            throw new InvalidOperationException(SR.ExceptionChartSerializerDefaultConstructorUndefined(pi.PropertyType.ToString()));
-        }
-
-        return ci.Invoke(null);
+        return accessor.Factory();
     }
 
     /// <summary>
-    /// Returns true if the object property should be serialized as
+    /// Returns <see langword="true" /> if the object property should be serialized as
     /// parent element attribute. Otherwise as a child element.
     /// </summary>
     /// <param name="pi">Property information.</param>
     /// <param name="parent">Object that the property belongs to.</param>
-    /// <returns>True if property should be serialized as attribute.</returns>
+    /// <returns><see langword="true" /> if property should be serialized as attribute.</returns>
     internal static bool ShouldSerializeAsAttribute(PropertyInfo pi, object parent)
     {
-        // Check if SerializationVisibilityAttribute is set
-        if (parent != null)
+        if (parent is not null &&
+            SerializerMetadataCache.GetTypeInfo(parent.GetType()).TryGetProperty(pi.Name, out PropertySerializationInfo propInfo))
         {
-            PropertyDescriptor pd = TypeDescriptor.GetProperties(parent)[pi.Name];
-            if (pd != null)
-            {
-                SerializationVisibilityAttribute styleAttribute = (SerializationVisibilityAttribute)pd.Attributes[typeof(SerializationVisibilityAttribute)];
-                if (styleAttribute != null)
-                {
-                    if (styleAttribute.Visibility == SerializationVisibility.Attribute)
-                    {
-                        return true;
-                    }
-                    else if (styleAttribute.Visibility == SerializationVisibility.Element)
-                    {
-                        return false;
-                    }
-                }
-            }
+            return propInfo.ShouldSerializeAsAttribute;
         }
 
         // If a simple type - serialize as property
@@ -823,45 +751,49 @@ internal abstract class SerializerBase
     }
 
     /// <summary>
-    /// Determines if this property should be serialized as attribute
+    /// Determines if this property should be serialized as attribute.
     /// </summary>
     /// <param name="pi">Property information.</param>
     /// <param name="objectToSerialize">Object that the property belongs to.</param>
-    /// <returns>True if should be serialized as attribute</returns>
+    /// <returns><see langword="true" /> if should be serialized as attribute.</returns>
     internal static bool SerializeICollAsAtribute(PropertyInfo pi, object objectToSerialize)
     {
-        if (objectToSerialize != null)
+        if (objectToSerialize is not null &&
+            SerializerMetadataCache.GetTypeInfo(objectToSerialize.GetType()).TryGetProperty(pi.Name, out PropertySerializationInfo propInfo))
         {
-            PropertyDescriptor pd = TypeDescriptor.GetProperties(objectToSerialize)[pi.Name];
-            if (pd != null)
-            {
-                SerializationVisibilityAttribute styleAttribute = (SerializationVisibilityAttribute)pd.Attributes[typeof(SerializationVisibilityAttribute)];
-                if (styleAttribute != null)
-                {
-                    if (styleAttribute.Visibility == SerializationVisibility.Attribute)
-                    {
-                        return true;
-                    }
-                }
-            }
+            return propInfo.SerializeICollAsAttribute;
         }
 
         return false;
     }
 
     /// <summary>
-    /// Returns true if the object property is serializable.
+    /// Returns <see langword="true" /> if the object property is serializable.
     /// </summary>
     /// <param name="propertyName">Property name.</param>
     /// <param name="parent">Object that the property belongs to.</param>
-    /// <returns>True if property is serializable.</returns>
+    /// <returns><see langword="true" /> if property is serializable.</returns>
     internal bool IsSerializableContent(string propertyName, object parent)
+    {
+        if (_serializableContent.Length == 0 && _nonSerializableContent.Length == 0)
+        {
+            return true;
+        }
+
+        return IsSerializableContent(propertyName, GetObjectName(parent));
+    }
+
+    /// <summary>
+    /// Returns <see langword="true" /> if the object property is serializable.
+    /// </summary>
+    /// <param name="propertyName">Property name.</param>
+    /// <param name="ownerClassName">Owner class name.</param>
+    /// <returns><see langword="true" /> if property is serializable.</returns>
+    internal bool IsSerializableContent(string propertyName, string ownerClassName)
     {
         bool serializable = true;
         if (_serializableContent.Length > 0 || _nonSerializableContent.Length > 0)
         {
-            string ownerClassName = GetObjectName(parent);
-
             // For serialzableClassFitType and serialzablePropertyFitType
             //  0 - undefined; 1 - '*'; 2 - 'Back*'; 3 - Exact
 
@@ -871,7 +803,6 @@ internal abstract class SerializerBase
             // Check if property in this class is part of the NON serializable content
             if (serializable)
             {
-
                 // For nonSerialzableClassFitType and nonSerialzablePropertyFitType
                 //  0 - undefined; 1 - '*'; 2 - 'Back*'; 3 - Exact
                 bool nonSerializable = IsPropertyInList(GetNonSerializableContentList(), ownerClassName, propertyName, out int nonSerialzableClassFitType, out int nonSerialzablePropertyFitType);
@@ -990,87 +921,19 @@ internal abstract class SerializerBase
     /// </summary>
     /// <param name="pd">Property descriptor.</param>
     /// <returns>A converter registered in TypeConverterAttribute or by property type</returns>
-    internal TypeConverter FindConverter(PropertyDescriptor pd)
+    internal static TypeConverter FindConverter(PropertyDescriptor pd)
     {
-        TypeConverter result;
-        TypeConverterAttribute typeConverterAttrib = (TypeConverterAttribute)pd.Attributes[typeof(TypeConverterAttribute)];
-        if (typeConverterAttrib != null && typeConverterAttrib.ConverterTypeName.Length > 0)
-        {
-            result = this.FindConverterByType(typeConverterAttrib);
-            if (result != null)
-            {
-                return result;
-            }
-
-            try
-            {
-                return pd.Converter;
-            }
-            catch (SecurityException)
-            {
-            }
-            catch (MethodAccessException)
-            {
-            }
-        }
-
-        return TypeDescriptor.GetConverter(pd.PropertyType);
+        return SerializerMetadataCache.ResolveConverter(pd);
     }
 
     /// <summary>
     /// Finds a converter by TypeConverterAttribute.
     /// </summary>
     /// <param name="attr">TypeConverterAttribute.</param>
-    /// <returns>TypeConvetrer or null</returns>
-    internal TypeConverter FindConverterByType(TypeConverterAttribute attr)
+    /// <returns>TypeConverter or <see langword="null" />.</returns>
+    internal static TypeConverter FindConverterByType(TypeConverterAttribute attr)
     {
-        // In default Intranet zone (partial trust) ConsrtuctorInfo.Invoke (PropertyDescriptor.Converter)
-        // throws SecurityException or MethodAccessException when the converter class is internal.
-        // Thats why we have this giant if - elseif here - to create type converters without reflection.
-        if (_converterDict.Contains(attr.ConverterTypeName))
-            return (TypeConverter)_converterDict[attr.ConverterTypeName];
-
-        ReadOnlySpan<char> typeStr = attr.ConverterTypeName.AsSpan();
-        int ind;
-        if ((ind = typeStr.IndexOf(',')) > -1)
-            typeStr = typeStr[..ind];
-
-        TypeConverter result = null;
-        if (typeStr.EndsWith(".CustomPropertiesTypeConverter", StringComparison.OrdinalIgnoreCase)) { result = new CustomPropertiesTypeConverter(); }
-        else if (typeStr.EndsWith(".DoubleNanValueConverter", StringComparison.OrdinalIgnoreCase)) { result = new DoubleNanValueConverter(); }
-        else if (typeStr.EndsWith(".DoubleDateNanValueConverter", StringComparison.OrdinalIgnoreCase)) { result = new DoubleDateNanValueConverter(); }
-        else if (typeStr.EndsWith(".ElementPositionConverter", StringComparison.OrdinalIgnoreCase)) { result = new ElementPositionConverter(); }
-        else if (typeStr.EndsWith(".SeriesAreaNameConverter", StringComparison.OrdinalIgnoreCase)) { result = new SeriesAreaNameConverter(); }
-        else if (typeStr.EndsWith(".ChartDataSourceConverter", StringComparison.OrdinalIgnoreCase)) { result = new ChartDataSourceConverter(); }
-        else if (typeStr.EndsWith(".SeriesDataSourceMemberConverter", StringComparison.OrdinalIgnoreCase)) { result = new SeriesDataSourceMemberConverter(); }
-        else if (typeStr.EndsWith(".SeriesLegendNameConverter", StringComparison.OrdinalIgnoreCase)) { result = new SeriesLegendNameConverter(); }
-        else if (typeStr.EndsWith(".ChartTypeConverter", StringComparison.OrdinalIgnoreCase)) { result = new ChartTypeConverter(); }
-        else if (typeStr.EndsWith(".SeriesNameConverter", StringComparison.OrdinalIgnoreCase)) { result = new SeriesNameConverter(); }
-        else if (typeStr.EndsWith(".NoNameExpandableObjectConverter", StringComparison.OrdinalIgnoreCase)) { result = new NoNameExpandableObjectConverter(); }
-        else if (typeStr.EndsWith(".DoubleArrayConverter", StringComparison.OrdinalIgnoreCase)) { result = new DoubleArrayConverter(); }
-        else if (typeStr.EndsWith(".DataPointValueConverter", StringComparison.OrdinalIgnoreCase)) { result = new DataPointValueConverter(); }
-        else if (typeStr.EndsWith(".SeriesYValueTypeConverter", StringComparison.OrdinalIgnoreCase)) { result = new SeriesYValueTypeConverter(typeof(ChartValueType)); }
-        else if (typeStr.EndsWith(".ColorArrayConverter", StringComparison.OrdinalIgnoreCase)) { result = new ColorArrayConverter(); }
-        else if (typeStr.EndsWith(".LegendAreaNameConverter", StringComparison.OrdinalIgnoreCase)) { result = new LegendAreaNameConverter(); }
-        else if (typeStr.EndsWith(".LegendConverter", StringComparison.OrdinalIgnoreCase)) { result = new LegendConverter(); }
-        else if (typeStr.EndsWith(".SizeEmptyValueConverter", StringComparison.OrdinalIgnoreCase)) { result = new SizeEmptyValueConverter(); }
-        else if (typeStr.EndsWith(".MarginExpandableObjectConverter", StringComparison.OrdinalIgnoreCase)) { result = new MarginExpandableObjectConverter(); }
-        else if (typeStr.EndsWith(".IntNanValueConverter", StringComparison.OrdinalIgnoreCase)) { result = new IntNanValueConverter(); }
-        else if (typeStr.EndsWith(".AxesArrayConverter", StringComparison.OrdinalIgnoreCase)) { result = new AxesArrayConverter(); }
-        else if (typeStr.EndsWith(".AxisLabelDateValueConverter", StringComparison.OrdinalIgnoreCase)) { result = new AxisLabelDateValueConverter(); }
-        else if (typeStr.EndsWith(".AxisMinMaxValueConverter", StringComparison.OrdinalIgnoreCase)) { result = new AxisMinMaxValueConverter(); }
-        else if (typeStr.EndsWith(".AxisCrossingValueConverter", StringComparison.OrdinalIgnoreCase)) { result = new AxisCrossingValueConverter(); }
-        else if (typeStr.EndsWith(".AxisMinMaxAutoValueConverter", StringComparison.OrdinalIgnoreCase)) { result = new AxisMinMaxAutoValueConverter(); }
-        else if (typeStr.EndsWith(".StripLineTitleAngleConverter", StringComparison.OrdinalIgnoreCase)) { result = new StripLineTitleAngleConverter(); }
-        else if (typeStr.EndsWith(".AxisIntervalValueConverter", StringComparison.OrdinalIgnoreCase)) { result = new AxisIntervalValueConverter(); }
-        else if (typeStr.EndsWith(".AxisElementIntervalValueConverter", StringComparison.OrdinalIgnoreCase)) { result = new AxisElementIntervalValueConverter(); }
-        else if (typeStr.EndsWith(".AnchorPointValueConverter", StringComparison.OrdinalIgnoreCase)) { result = new AnchorPointValueConverter(); }
-        else if (typeStr.EndsWith(".AnnotationAxisValueConverter", StringComparison.OrdinalIgnoreCase)) { result = new AnnotationAxisValueConverter(); }
-
-        if (result is not null)
-            _converterDict[attr.ConverterTypeName] = result;
-
-        return result;
+        return SerializerMetadataCache.FindConverterByTypeName(attr.ConverterTypeName);
     }
 
     #endregion Protected helper methods
@@ -1344,6 +1207,12 @@ internal class XmlFormatSerializer : SerializerBase
         }
     }
 
+    private static readonly TypeSerializationInfo s_dataPointTypeInfo = SerializerMetadataCache.GetTypeInfo(typeof(DataPoint));
+    private static readonly PropertySerializationInfo s_dpXValueProp = s_dataPointTypeInfo.TryGetProperty("XValue", out PropertySerializationInfo p) ? p : null;
+    private static readonly PropertySerializationInfo s_dpYValuesProp = s_dataPointTypeInfo.TryGetProperty("YValues", out PropertySerializationInfo p) ? p : null;
+    private static readonly PropertySerializationInfo s_dpIsEmptyProp = s_dataPointTypeInfo.TryGetProperty("IsEmpty", out PropertySerializationInfo p) ? p : null;
+    private static readonly PropertySerializationInfo s_dpCustomPropertiesProp = s_dataPointTypeInfo.TryGetProperty("CustomProperties", out PropertySerializationInfo p) ? p : null;
+
     /// <summary>
     /// Serialize specified object into the XML format.
     /// Method is called recursively to serialize child objects.
@@ -1355,28 +1224,27 @@ internal class XmlFormatSerializer : SerializerBase
     /// <param name="xmlDocument">The XmlDocument the parent node belongs to.</param>
     protected virtual void SerializeObject(object objectToSerialize, object parent, string elementName, XmlNode xmlParentNode, XmlDocument xmlDocument)
     {
+        PropertySerializationInfo parentPropInfo = null;
+        if (parent is not null)
+        {
+            SerializerMetadataCache.GetTypeInfo(parent.GetType()).TryGetProperty(elementName, out parentPropInfo);
+        }
+
+        SerializeObjectCore(objectToSerialize, parent, elementName, parentPropInfo, xmlParentNode, xmlDocument);
+    }
+
+    private void SerializeObjectCore(object objectToSerialize, object parent, string elementName, PropertySerializationInfo parentPropInfo, XmlNode xmlParentNode, XmlDocument xmlDocument)
+    {
         // Check input parameters
-        if (objectToSerialize == null)
+        if (objectToSerialize is null)
         {
             return;
         }
 
         // Check if object should be serialized
-        if (parent != null)
+        if (parentPropInfo is not null && parentPropInfo.IsHidden)
         {
-            PropertyDescriptor pd = TypeDescriptor.GetProperties(parent)[elementName];
-            if (pd != null)
-            {
-                SerializationVisibilityAttribute styleAttribute = (SerializationVisibilityAttribute)pd.Attributes[typeof(SerializationVisibilityAttribute)];
-                if (styleAttribute != null)
-                {
-                    // Hidden property
-                    if (styleAttribute.Visibility == SerializationVisibility.Hidden)
-                    {
-                        return;
-                    }
-                }
-            }
+            return;
         }
 
         // Check if object is a collection
@@ -1420,96 +1288,61 @@ internal class XmlFormatSerializer : SerializerBase
             templateListItem = true;
         }
 
-        // Retrieve properties list of the object
-        PropertyInfo[] properties = objectToSerialize.GetType().GetProperties();
-        if (properties != null)
+        // Retrieve cached properties metadata of the object
+        TypeSerializationInfo typeInfo = SerializerMetadataCache.GetTypeInfo(objectToSerialize.GetType());
+        bool isRoot = parent is null;
+        foreach (PropertySerializationInfo prop in typeInfo.Properties)
         {
-            // Loop through all properties and serialize public properties
-            foreach (PropertyInfo pi in properties)
+            // Skip "Name" property from collection items in template mode
+            if (templateListItem && prop.IsNameProperty)
             {
-                // Skip "Name" property from collection items in template mode
-                if (templateListItem && pi.Name == "Name")
+                continue;
+            }
+
+            // Skip inherited properties from the root object
+            if (isRoot && prop.IsChartBasePropertyForRoot)
+            {
+                continue;
+            }
+
+            // Check if this property is serializable content
+            if (!IsSerializableContent(prop.Name, typeInfo.TypeName))
+            {
+                continue;
+            }
+
+            // Serialize collection
+            if (prop.IsCollection && !prop.SerializeICollAsAttribute)
+            {
+                // Check if SerializationVisibilityAttribute is set or "ShouldSerialize" returns false
+                if (!prop.IsHidden && prop.ShouldSerialize(objectToSerialize))
+                {
+                    SerializeCollection(prop.GetValue(objectToSerialize), prop.Name, xmlNode, xmlDocument);
+                }
+            }
+
+            // Serialize public properties with Get and Set methods
+            else if (prop.CanRead && prop.CanWrite)
+            {
+                // Skip indexes
+                if (prop.IsItemName)
                 {
                     continue;
                 }
 
-                // Skip inherited properties from the root object
-                if (IsChartBaseProperty(objectToSerialize, parent, pi))
+                // Check if an object should be serialized as a property or as a class
+                if (prop.ShouldSerializeAsAttribute)
                 {
-                    continue;
+                    // Serialize property
+                    SerializePropertyCore(prop.GetValue(objectToSerialize), objectToSerialize, prop, xmlNode, xmlDocument);
                 }
-
-                // Check if this property is serializable content
-                if (!IsSerializableContent(pi.Name, objectToSerialize))
+                else
                 {
-                    continue;
-                }
-
-                // Serialize collection
-
-                if (pi.CanRead && pi.PropertyType.GetInterface("ICollection", true) != null && !SerializeICollAsAtribute(pi, objectToSerialize))
-                {
-                    // Check if SerializationVisibilityAttribute is set
-                    bool serialize = true;
-                    if (objectToSerialize != null)
-                    {
-                        PropertyDescriptor pd = TypeDescriptor.GetProperties(objectToSerialize)[pi.Name];
-                        if (pd != null)
-                        {
-                            SerializationVisibilityAttribute styleAttribute = (SerializationVisibilityAttribute)pd.Attributes[typeof(SerializationVisibilityAttribute)];
-                            if (styleAttribute != null)
-                            {
-                                if (styleAttribute.Visibility == SerializationVisibility.Hidden)
-                                {
-                                    serialize = false;
-                                }
-                            }
-                        }
-                    }
-                    // Check if collection has "ShouldSerialize" method
-                    MethodInfo mi = objectToSerialize.GetType().GetMethod("ShouldSerialize" + pi.Name, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-                    if (mi != null)
-                    {
-                        object result = mi.Invoke(objectToSerialize, null);
-                        if (result is bool && (bool)result == false)
-                        {
-                            // Do not serialize collection
-                            serialize = false;
-                        }
-                    }
-
-                    // Serialize collection
-                    if (serialize)
-                    {
-                        SerializeCollection(pi.GetValue(objectToSerialize, null), pi.Name, xmlNode, xmlDocument);
-                    }
-                }
-
-                // Serialize public properties with Get and Set methods
-                else if (pi.CanRead && pi.CanWrite)
-                {
-                    // Skip indexes
-                    if (pi.Name == "Item")
-                    {
-                        continue;
-                    }
-
-                    // Check if an object should be serialized as a property or as a class
-                    if (ShouldSerializeAsAttribute(pi, objectToSerialize))
-                    {
-                        // Serialize property
-                        SerializeProperty(pi.GetValue(objectToSerialize, null), objectToSerialize, pi.Name, xmlNode, xmlDocument);
-                    }
-                    else
-                    {
-                        // Serialize inner object
-                        SerializeObject(pi.GetValue(objectToSerialize, null), objectToSerialize, pi.Name, xmlNode, xmlDocument);
-                    }
+                    // Serialize inner object
+                    SerializeObjectCore(prop.GetValue(objectToSerialize), objectToSerialize, prop.Name, prop, xmlNode, xmlDocument);
                 }
             }
         }
-
-        return;
     }
 
     /// <summary>
@@ -1520,50 +1353,59 @@ internal class XmlFormatSerializer : SerializerBase
     /// <param name="xmlDocument">The XML document.</param>
     internal void SerializeDataPoint(object objectToSerialize, XmlNode xmlParentNode, XmlDocument xmlDocument)
     {
+        Type pointType = objectToSerialize.GetType();
+        bool isExactDataPoint = pointType == typeof(DataPoint);
+        TypeSerializationInfo typeInfo = isExactDataPoint ? s_dataPointTypeInfo : SerializerMetadataCache.GetTypeInfo(pointType);
+
         // Create object element inside the parents node
-        XmlNode xmlNode = xmlDocument.CreateElement(GetObjectName(objectToSerialize));
+        XmlNode xmlNode = xmlDocument.CreateElement(typeInfo.TypeName);
         xmlParentNode.AppendChild(xmlNode);
 
         DataPoint dataPoint = objectToSerialize as DataPoint;
-        if (dataPoint.XValue != 0d && IsSerializableContent("XValue", objectToSerialize))
+        if (dataPoint.XValue != 0d && IsSerializableContent("XValue", typeInfo.TypeName))
         {
+            PropertySerializationInfo xProp = isExactDataPoint ? s_dpXValueProp : (typeInfo.TryGetProperty("XValue", out PropertySerializationInfo p) ? p : null);
             XmlAttribute attrib = xmlDocument.CreateAttribute("XValue");
-            attrib.Value = GetXmlValue(dataPoint.XValue, dataPoint, "XValue");
+            attrib.Value = GetXmlValue(dataPoint.XValue, xProp);
             xmlNode.Attributes.Append(attrib);
         }
 
-        if (dataPoint.YValues.Length > 0 && IsSerializableContent("YValues", objectToSerialize))
+        if (dataPoint.YValues.Length > 0 && IsSerializableContent("YValues", typeInfo.TypeName))
         {
+            PropertySerializationInfo yProp = isExactDataPoint ? s_dpYValuesProp : (typeInfo.TryGetProperty("YValues", out PropertySerializationInfo p) ? p : null);
             XmlAttribute attrib = xmlDocument.CreateAttribute("YValues");
-            attrib.Value = GetXmlValue(dataPoint.YValues, dataPoint, "YValues");
+            attrib.Value = GetXmlValue(dataPoint.YValues, yProp);
             xmlNode.Attributes.Append(attrib);
         }
 
-        if (dataPoint.IsEmpty && IsSerializableContent("IsEmpty", objectToSerialize))
+        if (dataPoint.IsEmpty && IsSerializableContent("IsEmpty", typeInfo.TypeName))
         {
+            PropertySerializationInfo emptyProp = isExactDataPoint ? s_dpIsEmptyProp : (typeInfo.TryGetProperty("IsEmpty", out PropertySerializationInfo p) ? p : null);
             XmlAttribute attrib = xmlDocument.CreateAttribute("IsEmpty");
-            attrib.Value = GetXmlValue(dataPoint.isEmptyPoint, dataPoint, "IsEmpty");
+            attrib.Value = GetXmlValue(dataPoint.isEmptyPoint, emptyProp);
             xmlNode.Attributes.Append(attrib);
         }
 
-        foreach (var entry in dataPoint.commonCustomProperties)
+        foreach (KeyValuePair<CommonCustomProperties, object> entry in dataPoint.commonCustomProperties)
         {
             string properyName = entry.Key.ToString();
-            if (IsSerializableContent(properyName, objectToSerialize))
+            if (IsSerializableContent(properyName, typeInfo.TypeName))
             {
+                typeInfo.TryGetProperty(properyName, out PropertySerializationInfo propInfo);
                 XmlAttribute attrib = xmlDocument.CreateAttribute(properyName);
-                attrib.Value = GetXmlValue(entry.Value, dataPoint, properyName);
+                attrib.Value = GetXmlValue(entry.Value, propInfo);
                 xmlNode.Attributes.Append(attrib);
             }
         }
 
-        if (dataPoint.customProperties.Count > 0 && IsSerializableContent("CustomProperties", objectToSerialize))
+        if (dataPoint.customProperties.Count > 0 && IsSerializableContent("CustomProperties", typeInfo.TypeName))
         {
             string customProperties = dataPoint.CustomProperties;
             if (!string.IsNullOrEmpty(customProperties))
             {
+                PropertySerializationInfo customProp = isExactDataPoint ? s_dpCustomPropertiesProp : (typeInfo.TryGetProperty("CustomProperties", out PropertySerializationInfo p) ? p : null);
                 XmlAttribute attrib = xmlDocument.CreateAttribute("CustomProperties");
-                attrib.Value = GetXmlValue(customProperties, dataPoint, "CustomProperties");
+                attrib.Value = GetXmlValue(customProperties, customProp);
                 xmlNode.Attributes.Append(attrib);
             }
         }
@@ -1610,54 +1452,55 @@ internal class XmlFormatSerializer : SerializerBase
     protected virtual void SerializeProperty(object objectToSerialize, object parent, string elementName, XmlNode xmlParentNode, XmlDocument xmlDocument)
     {
         // Check input parameters
-        if (objectToSerialize == null || parent == null)
+        if (objectToSerialize is null || parent is null)
+        {
+            return;
+        }
+
+        SerializerMetadataCache.GetTypeInfo(parent.GetType()).TryGetProperty(elementName, out PropertySerializationInfo propInfo);
+        SerializePropertyCore(objectToSerialize, parent, propInfo, elementName, xmlParentNode, xmlDocument);
+    }
+
+    private static void SerializePropertyCore(object objectToSerialize, object parent, PropertySerializationInfo propInfo, XmlNode xmlParentNode, XmlDocument xmlDocument)
+    {
+        SerializePropertyCore(objectToSerialize, parent, propInfo, propInfo.Name, xmlParentNode, xmlDocument);
+    }
+
+    private static void SerializePropertyCore(object objectToSerialize, object parent, PropertySerializationInfo propInfo, string elementName, XmlNode xmlParentNode, XmlDocument xmlDocument)
+    {
+        // Check input parameters
+        if (objectToSerialize is null || parent is null)
         {
             return;
         }
 
         // Check if property has non-default value
-        PropertyDescriptor pd = TypeDescriptor.GetProperties(parent)[elementName];
-        if (pd != null)
+        if (propInfo is not null)
         {
-            DefaultValueAttribute defValueAttribute = (DefaultValueAttribute)pd.Attributes[typeof(DefaultValueAttribute)];
-            if (defValueAttribute != null)
+            if (propInfo.HasDefaultValue)
             {
-                if (objectToSerialize.Equals(defValueAttribute.Value))
+                if (objectToSerialize.Equals(propInfo.DefaultValue))
                 {
                     // Do not serialize properties with default values
                     return;
                 }
             }
-            else
+            else if (!propInfo.ShouldSerialize(parent))
             {
-                // Check if property has "ShouldSerialize" method
-                MethodInfo mi = parent.GetType().GetMethod("ShouldSerialize" + elementName, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-                if (mi != null)
-                {
-                    object result = mi.Invoke(parent, null);
-                    if (result is bool && (bool)result == false)
-                    {
-                        // Do not serialize properties with default values
-                        return;
-                    }
-                }
+                // Do not serialize properties with default values
+                return;
             }
 
             // Check XmlFormatSerializerStyle attribute
-            SerializationVisibilityAttribute styleAttribute = (SerializationVisibilityAttribute)pd.Attributes[typeof(SerializationVisibilityAttribute)];
-            if (styleAttribute != null)
+            if (propInfo.IsHidden)
             {
-                // Hidden property
-                if (styleAttribute.Visibility == SerializationVisibility.Hidden)
-                {
-                    return;
-                }
+                return;
             }
         }
 
         // Serialize property as a parents node attribute
         XmlAttribute attrib = xmlDocument.CreateAttribute(elementName);
-        attrib.Value = GetXmlValue(objectToSerialize, parent, elementName);
+        attrib.Value = GetXmlValue(objectToSerialize, propInfo);
         xmlParentNode.Attributes.Append(attrib);
     }
 
@@ -1667,8 +1510,19 @@ internal class XmlFormatSerializer : SerializerBase
     /// <param name="obj">Object to convert.</param>
     /// <param name="parent">Object parent.</param>
     /// <param name="elementName">Object name.</param>
-    /// <returns>Object value as strig.</returns>
-    protected string GetXmlValue(object obj, object parent, string elementName)
+    /// <returns>Object value as string.</returns>
+    protected static string GetXmlValue(object obj, object parent, string elementName)
+    {
+        PropertySerializationInfo propInfo = null;
+        if (parent is not null)
+        {
+            SerializerMetadataCache.GetTypeInfo(parent.GetType()).TryGetProperty(elementName, out propInfo);
+        }
+
+        return GetXmlValue(obj, propInfo);
+    }
+
+    private static string GetXmlValue(object obj, PropertySerializationInfo propInfo)
     {
         if (obj is string objStr)
         {
@@ -1696,14 +1550,9 @@ internal class XmlFormatSerializer : SerializerBase
         }
 
         // Look for the converter set with the attribute
-        PropertyDescriptor pd = TypeDescriptor.GetProperties(parent)[elementName];
-        if (pd != null)
+        if (propInfo is not null && propInfo.CanConvertToString)
         {
-            TypeConverter converter = this.FindConverter(pd);
-            if (converter != null && converter.CanConvertTo(typeof(string)))
-            {
-                return converter.ConvertToString(null, CultureInfo.InvariantCulture, obj);
-            }
+            return propInfo.Converter.ConvertToString(null, CultureInfo.InvariantCulture, obj);
         }
 
         // Try using default string conversion
@@ -1898,6 +1747,8 @@ internal class XmlFormatSerializer : SerializerBase
             return setPropertiesNumber;
         }
 
+        TypeSerializationInfo typeInfo = SerializerMetadataCache.GetTypeInfo(objectToDeserialize.GetType());
+
         // Loop through all node properties
         foreach (XmlAttribute attr in xmlParentNode.Attributes)
         {
@@ -1908,9 +1759,9 @@ internal class XmlFormatSerializer : SerializerBase
             }
 
             // Check if this property is serializable content
-            if (IsSerializableContent(attr.Name, objectToDeserialize))
+            if (IsSerializableContent(attr.Name, typeInfo.TypeName))
             {
-                SetXmlValue(objectToDeserialize, attr.Name, attr.Value);
+                SetXmlValue(objectToDeserialize, typeInfo, attr.Name, attr.Value);
                 ++setPropertiesNumber;
             }
         }
@@ -2007,13 +1858,12 @@ internal class XmlFormatSerializer : SerializerBase
             else
             {
                 // Check if this property is serializable content
-                if (IsSerializableContent(childNode.Name, objectToDeserialize))
+                if (IsSerializableContent(childNode.Name, typeInfo.TypeName))
                 {
-                    // Deserialize the property using property descriptor
-                    PropertyDescriptor pd = TypeDescriptor.GetProperties(objectToDeserialize)[childNode.Name];
-                    if (pd != null)
+                    // Deserialize the property using cached property metadata
+                    if (typeInfo.TryGetProperty(childNode.Name, out PropertySerializationInfo propInfo) && propInfo.PropertyDescriptor is not null)
                     {
-                        object innerObject = pd.GetValue(objectToDeserialize);
+                        object innerObject = propInfo.GetValue(objectToDeserialize);
 
                         // Deserialize list item object
                         setPropertiesNumber += DeserializeObject(innerObject, objectToDeserialize, childNode.Name, childNode, xmlDocument);
@@ -2033,50 +1883,40 @@ internal class XmlFormatSerializer : SerializerBase
     /// Sets a property of an object using name and value as string.
     /// </summary>
     /// <param name="obj">Object to set.</param>
+    /// <param name="typeInfo">Cached metadata for <paramref name="obj"/>.</param>
     /// <param name="attrName">Attribute (property) name.</param>
-    /// <param name="attrValue">Object value..</param>
-    /// <returns>Object value as strig.</returns>
+    /// <param name="attrValue">Object value.</param>
     [SuppressMessage("Reliability", "CA2000:Dispose objects before losing scope", Justification = "<Pending>")]
-    private void SetXmlValue(object obj, string attrName, string attrValue)
+    private void SetXmlValue(object obj, TypeSerializationInfo typeInfo, string attrName, string attrValue)
     {
-        PropertyInfo pi = obj.GetType().GetProperty(attrName);
-        if (pi != null)
+        if (typeInfo.TryGetProperty(attrName, out PropertySerializationInfo propInfo))
         {
             // Convert string to object value
             object objValue = attrValue;
 
-            if (pi.PropertyType == typeof(string))
+            if (propInfo.PropertyType == typeof(string))
             {
                 objValue = attrValue;
             }
-            else if (pi.PropertyType == typeof(Font))
+            else if (propInfo.PropertyType == typeof(Font))
             {
                 objValue = FontFromString(attrValue);
             }
-            else if (pi.PropertyType == typeof(Color))
+            else if (propInfo.PropertyType == typeof(Color))
             {
                 objValue = (Color)colorConverter.ConvertFromString(null, CultureInfo.InvariantCulture, attrValue);
             }
-            else if (pi.PropertyType == typeof(Image))
+            else if (propInfo.PropertyType == typeof(Image))
             {
                 objValue = ImageFromString(attrValue);
             }
-            else
+            else if (propInfo.CanConvertFromString)
             {
-                // Look for the converter set with the attribute
-                PropertyDescriptor pd = TypeDescriptor.GetProperties(obj)[attrName];
-                if (pd != null)
-                {
-                    TypeConverter converter = this.FindConverter(pd);
-                    if (converter != null && converter.CanConvertFrom(typeof(string)))
-                    {
-                        objValue = converter.ConvertFromString(null, CultureInfo.InvariantCulture, attrValue);
-                    }
-                }
+                objValue = propInfo.Converter.ConvertFromString(null, CultureInfo.InvariantCulture, attrValue);
             }
 
             // Set object value
-            pi.SetValue(obj, objValue, null);
+            propInfo.SetValue(obj, objValue);
         }
         else if (!IsUnknownAttributeIgnored)
         {
@@ -2191,6 +2031,12 @@ internal class BinaryFormatSerializer : SerializerBase
         writer.Seek(0, SeekOrigin.Begin);
     }
 
+    private static readonly TypeSerializationInfo s_dataPointTypeInfo = SerializerMetadataCache.GetTypeInfo(typeof(DataPoint));
+    private static readonly PropertySerializationInfo s_dpXValueProp = s_dataPointTypeInfo.TryGetProperty("XValue", out PropertySerializationInfo p) ? p : null;
+    private static readonly PropertySerializationInfo s_dpYValuesProp = s_dataPointTypeInfo.TryGetProperty("YValues", out PropertySerializationInfo p) ? p : null;
+    private static readonly PropertySerializationInfo s_dpIsEmptyProp = s_dataPointTypeInfo.TryGetProperty("IsEmpty", out PropertySerializationInfo p) ? p : null;
+    private static readonly PropertySerializationInfo s_dpCustomPropertiesProp = s_dataPointTypeInfo.TryGetProperty("CustomProperties", out PropertySerializationInfo p) ? p : null;
+
     /// <summary>
     /// Serialize specified object into the binary format.
     /// Method is called recursively to serialize child objects.
@@ -2201,28 +2047,27 @@ internal class BinaryFormatSerializer : SerializerBase
     /// <param name="writer">Binary writer object.</param>
     internal virtual void SerializeObject(object objectToSerialize, object parent, string elementName, BinaryWriter writer)
     {
+        PropertySerializationInfo parentPropInfo = null;
+        if (parent is not null)
+        {
+            SerializerMetadataCache.GetTypeInfo(parent.GetType()).TryGetProperty(elementName, out parentPropInfo);
+        }
+
+        SerializeObjectCore(objectToSerialize, parent, elementName, parentPropInfo, writer);
+    }
+
+    private void SerializeObjectCore(object objectToSerialize, object parent, string elementName, PropertySerializationInfo parentPropInfo, BinaryWriter writer)
+    {
         // Check input parameters
-        if (objectToSerialize == null)
+        if (objectToSerialize is null)
         {
             return;
         }
 
         // Check if object should be serialized
-        if (parent != null)
+        if (parentPropInfo is not null && parentPropInfo.IsHidden)
         {
-            PropertyDescriptor pd = TypeDescriptor.GetProperties(parent)[elementName];
-            if (pd != null)
-            {
-                SerializationVisibilityAttribute styleAttribute = (SerializationVisibilityAttribute)pd.Attributes[typeof(SerializationVisibilityAttribute)];
-                if (styleAttribute != null)
-                {
-                    // Hidden property
-                    if (styleAttribute.Visibility == SerializationVisibility.Hidden)
-                    {
-                        return;
-                    }
-                }
-            }
+            return;
         }
 
         // Check if object is a collection
@@ -2234,101 +2079,72 @@ internal class BinaryFormatSerializer : SerializerBase
         }
 
         // Write object ID (hash of the name) into the writer
-        writer.Write(GetStringHashCode(elementName));
+        writer.Write(parentPropInfo is not null ? parentPropInfo.NameHash : GetStringHashCode(elementName));
 
         // Remember position where object data is started
         long elementStartPosition = writer.Seek(0, SeekOrigin.Current);
 
-        // Retrieve properties list of the object
+        // Retrieve cached properties metadata of the object
         List<string> propNamesList = null;
 #if DEBUG
         propNamesList = [];
 #endif
-        PropertyInfo[] properties = objectToSerialize.GetType().GetProperties();
-        if (properties != null)
+        TypeSerializationInfo typeInfo = SerializerMetadataCache.GetTypeInfo(objectToSerialize.GetType());
+        bool isRoot = parent is null;
+        foreach (PropertySerializationInfo prop in typeInfo.Properties)
         {
-            // Loop through all properties and serialize public properties
-            foreach (PropertyInfo pi in properties)
+            // Skip inherited properties from the root object
+            if (isRoot && prop.IsChartBasePropertyForRoot)
             {
-                // Skip inherited properties from the root object
-                if (IsChartBaseProperty(objectToSerialize, parent, pi))
+                continue;
+            }
+
+            // Serialize collection
+            if (prop.IsCollection && !prop.SerializeICollAsAttribute)
+            {
+                bool serialize = IsSerializableContent(prop.Name, typeInfo.TypeName) &&
+                    !prop.IsHidden &&
+                    prop.ShouldSerialize(objectToSerialize);
+
+                // Serialize collection
+                if (serialize)
+                {
+                    propNamesList?.Add(prop.Name);
+                    SerializeCollection(prop.GetValue(objectToSerialize), prop.Name, writer);
+                }
+            }
+
+            // Serialize public properties with Get and Set methods
+            else if (prop.CanRead && prop.CanWrite)
+            {
+                // Skip indexes
+                if (prop.IsItemName)
                 {
                     continue;
                 }
 
-                // Serialize collection
-                if (pi.CanRead && pi.PropertyType.GetInterface("ICollection", true) != null && !SerializeICollAsAtribute(pi, objectToSerialize))
+                // Check if this property is serializable content
+                if (IsSerializableContent(prop.Name, typeInfo.TypeName))
                 {
-                    bool serialize = IsSerializableContent(pi.Name, objectToSerialize);
-                    // fixing Axes Array Framework 2.0 side effect
-                    // fixed by:DT
-                    if (serialize && objectToSerialize != null)
+                    // Check if an object should be serialized as a property or as a class
+                    if (prop.ShouldSerializeAsAttribute)
                     {
-                        PropertyDescriptor pd = TypeDescriptor.GetProperties(objectToSerialize)[pi.Name];
-                        if (pd != null)
-                        {
-                            SerializationVisibilityAttribute styleAttribute = (SerializationVisibilityAttribute)pd.Attributes[typeof(SerializationVisibilityAttribute)];
-                            if (styleAttribute != null)
-                            {
-                                if (styleAttribute.Visibility == SerializationVisibility.Hidden)
-                                {
-                                    serialize = false;
-                                }
-                            }
-                        }
+                        // Serialize property
+                        SerializePropertyCore(prop.GetValue(objectToSerialize), objectToSerialize, prop, writer);
                     }
-
-                    MethodInfo mi = objectToSerialize.GetType().GetMethod("ShouldSerialize" + pi.Name, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-                    if (serialize && mi != null)
+                    else
                     {
-                        object result = mi.Invoke(objectToSerialize, null);
-                        if (result is bool v && v == false)
-                        {
-                            // Do not serialize collection
-                            serialize = false;
-                        }
-                    }
-
-                    // Serialize collection
-                    if (serialize)
-                    {
-                        propNamesList?.Add(pi.Name);
-                        SerializeCollection(pi.GetValue(objectToSerialize, null), pi.Name, writer);
+                        // Serialize inner object
+                        SerializeObjectCore(prop.GetValue(objectToSerialize), objectToSerialize, prop.Name, prop, writer);
                     }
                 }
 
-                // Serialize public properties with Get and Set methods
-                else if (pi.CanRead && pi.CanWrite)
-                {
-                    // Skip indexes
-                    if (pi.Name == "Item")
-                    {
-                        continue;
-                    }
-
-                    // Check if this property is serializable content
-                    if (IsSerializableContent(pi.Name, objectToSerialize))
-                    {
-                        // Check if an object should be serialized as a property or as a class
-                        if (ShouldSerializeAsAttribute(pi, objectToSerialize))
-                        {
-                            // Serialize property
-                            SerializeProperty(pi.GetValue(objectToSerialize, null), objectToSerialize, pi.Name, writer);
-                        }
-                        else
-                        {
-                            // Serialize inner object
-                            SerializeObject(pi.GetValue(objectToSerialize, null), objectToSerialize, pi.Name, writer);
-                        }
-                    }
-
-                    propNamesList?.Add(pi.Name);
-                }
+                propNamesList?.Add(prop.Name);
             }
-
-            // Check that all properties have unique IDs only in DEBUG
-            CheckPropertiesID(propNamesList);
         }
+
+        // Check that all properties have unique IDs only in DEBUG
+        CheckPropertiesID(propNamesList);
 
         // If position of the writer did not change - nothing was written
         if (writer.Seek(0, SeekOrigin.Current) == elementStartPosition)
@@ -2343,8 +2159,6 @@ internal class BinaryFormatSerializer : SerializerBase
             // Write the end objectTag
             writer.Write((short)0);
         }
-
-        return;
     }
 
     /// <summary>
@@ -2355,41 +2169,52 @@ internal class BinaryFormatSerializer : SerializerBase
     /// <param name="writer">The writer.</param>
     private void SerializeDataPoint(object objectToSerialize, string elementName, BinaryWriter writer)
     {
+        Type pointType = objectToSerialize.GetType();
+        bool isExactDataPoint = pointType == typeof(DataPoint);
+        TypeSerializationInfo typeInfo = isExactDataPoint ? s_dataPointTypeInfo : SerializerMetadataCache.GetTypeInfo(pointType);
+
         // Write object ID (hash of the name) into the writer
         writer.Write(GetStringHashCode(elementName));
         // Remember position where object data is started
         long elementStartPosition = writer.Seek(0, SeekOrigin.Current);
 
         DataPoint dataPoint = objectToSerialize as DataPoint;
-        if (dataPoint.XValue != 0d && IsSerializableContent("XValue", objectToSerialize))
+        if (dataPoint.XValue != 0d && IsSerializableContent("XValue", typeInfo.TypeName))
         {
-            SerializeProperty(dataPoint.XValue, dataPoint, "XValue", writer);
+            PropertySerializationInfo xProp = isExactDataPoint ? s_dpXValueProp : (typeInfo.TryGetProperty("XValue", out PropertySerializationInfo p) ? p : null);
+            SerializePropertyCore(dataPoint.XValue, dataPoint, xProp, "XValue", writer);
         }
 
-        if (dataPoint.YValues.Length > 0 && IsSerializableContent("YValues", objectToSerialize))
+        if (dataPoint.YValues.Length > 0 && IsSerializableContent("YValues", typeInfo.TypeName))
         {
-            SerializeProperty(dataPoint.YValues, dataPoint, "YValues", writer);
+            PropertySerializationInfo yProp = isExactDataPoint ? s_dpYValuesProp : (typeInfo.TryGetProperty("YValues", out PropertySerializationInfo p) ? p : null);
+            SerializePropertyCore(dataPoint.YValues, dataPoint, yProp, "YValues", writer);
         }
 
-        if (dataPoint.IsEmpty && IsSerializableContent("IsEmpty", objectToSerialize))
+        if (dataPoint.IsEmpty && IsSerializableContent("IsEmpty", typeInfo.TypeName))
         {
-            SerializeProperty(dataPoint.IsEmpty, dataPoint, "IsEmpty", writer);
+            PropertySerializationInfo emptyProp = isExactDataPoint ? s_dpIsEmptyProp : (typeInfo.TryGetProperty("IsEmpty", out PropertySerializationInfo p) ? p : null);
+            SerializePropertyCore(dataPoint.IsEmpty, dataPoint, emptyProp, "IsEmpty", writer);
         }
 
-        foreach (var entry in dataPoint.commonCustomProperties)
+        foreach (KeyValuePair<CommonCustomProperties, object> entry in dataPoint.commonCustomProperties)
         {
             string properyName = entry.Key.ToString();
-            if (IsSerializableContent(properyName, objectToSerialize))
+            if (IsSerializableContent(properyName, typeInfo.TypeName))
             {
-                SerializeProperty(entry.Value, dataPoint, properyName, writer);
+                typeInfo.TryGetProperty(properyName, out PropertySerializationInfo propInfo);
+                SerializePropertyCore(entry.Value, dataPoint, propInfo, properyName, writer);
             }
         }
 
-        if (dataPoint.customProperties.Count > 0 && IsSerializableContent("CustomProperties", objectToSerialize))
+        if (dataPoint.customProperties.Count > 0 && IsSerializableContent("CustomProperties", typeInfo.TypeName))
         {
             string customProperties = dataPoint.CustomProperties;
             if (!string.IsNullOrEmpty(customProperties))
-                SerializeProperty(customProperties, dataPoint, "CustomProperties", writer);
+            {
+                PropertySerializationInfo customProp = isExactDataPoint ? s_dpCustomPropertiesProp : (typeInfo.TryGetProperty("CustomProperties", out PropertySerializationInfo p) ? p : null);
+                SerializePropertyCore(customProperties, dataPoint, customProp, "CustomProperties", writer);
+            }
         }
 
         // If position of the writer did not change - nothing was written
@@ -2463,49 +2288,54 @@ internal class BinaryFormatSerializer : SerializerBase
     internal virtual void SerializeProperty(object objectToSerialize, object parent, string elementName, BinaryWriter writer)
     {
         // Check input parameters
-        if (objectToSerialize == null || parent == null)
+        if (objectToSerialize is null || parent is null)
+        {
+            return;
+        }
+
+        SerializerMetadataCache.GetTypeInfo(parent.GetType()).TryGetProperty(elementName, out PropertySerializationInfo propInfo);
+        SerializePropertyCore(objectToSerialize, parent, propInfo, elementName, writer);
+    }
+
+    private static void SerializePropertyCore(object objectToSerialize, object parent, PropertySerializationInfo propInfo, BinaryWriter writer)
+    {
+        SerializePropertyCore(objectToSerialize, parent, propInfo, propInfo.Name, writer);
+    }
+
+    private static void SerializePropertyCore(object objectToSerialize, object parent, PropertySerializationInfo propInfo, string elementName, BinaryWriter writer)
+    {
+        // Check input parameters
+        if (objectToSerialize is null || parent is null)
         {
             return;
         }
 
         // Check if property has non-default value
-        PropertyDescriptor pd = TypeDescriptor.GetProperties(parent)[elementName];
-        if (pd != null)
+        if (propInfo is not null)
         {
-            DefaultValueAttribute defValueAttribute = (DefaultValueAttribute)pd.Attributes[typeof(DefaultValueAttribute)];
-            if (defValueAttribute != null)
+            if (propInfo.HasDefaultValue)
             {
-                if (objectToSerialize.Equals(defValueAttribute.Value))
+                if (objectToSerialize.Equals(propInfo.DefaultValue))
                 {
                     // Do not serialize properties with default values
                     return;
                 }
             }
-            else
+            else if (!propInfo.ShouldSerialize(parent))
             {
-                // Check if property has "ShouldSerialize" method
-                MethodInfo mi = parent.GetType().GetMethod("ShouldSerialize" + elementName, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-                if (mi != null)
-                {
-                    object result = mi.Invoke(parent, null);
-                    if (result is bool boolean && boolean == false)
-                    {
-                        // Do not serialize properties with default values
-                        return;
-                    }
-                }
+                // Do not serialize properties with default values
+                return;
             }
 
             // Check XmlFormatSerializerStyle attribute
-            SerializationVisibilityAttribute styleAttribute = (SerializationVisibilityAttribute)pd.Attributes[typeof(SerializationVisibilityAttribute)];
-            if (styleAttribute != null)
+            if (propInfo.IsHidden)
             {
-                // Hidden property
-                if (styleAttribute.Visibility == SerializationVisibility.Hidden)
-                {
-                    return;
-                }
+                return;
             }
+
+            // Write property using cached hash
+            WritePropertyValue(objectToSerialize, propInfo.NameHash, writer);
+            return;
         }
 
         // Write property
@@ -2513,16 +2343,20 @@ internal class BinaryFormatSerializer : SerializerBase
     }
 
     /// <summary>
-    /// Converts object value into the string.
+    /// Writes property value using its name hash.
     /// </summary>
     /// <param name="obj">Object to convert.</param>
     /// <param name="elementName">Object name.</param>
     /// <param name="writer">Binary writer.</param>
-    /// <returns>Object value as string.</returns>
     internal static void WritePropertyValue(object obj, string elementName, BinaryWriter writer)
     {
+        WritePropertyValue(obj, GetStringHashCode(elementName), writer);
+    }
+
+    private static void WritePropertyValue(object obj, short propertyHash, BinaryWriter writer)
+    {
         // Write property ID (hash of the name) into the writer
-        writer.Write(GetStringHashCode(elementName));
+        writer.Write(propertyHash);
 
         if (obj is bool boolean)
         {
@@ -2796,46 +2630,17 @@ internal class BinaryFormatSerializer : SerializerBase
         }
 
         // Special handling for the collections
-        Type[] assemblyTypes = null;
+        TypeSerializationInfo typeInfo = SerializerMetadataCache.GetTypeInfo(objectToDeserialize.GetType());
         int listItemIndex = 0;
-
 
         if (objectToDeserialize is IList list)
         {
-            PropertyInfo listItemPI = objectToDeserialize.GetType().GetProperty("Item", [typeof(int)]);
             // Loop through all list items
             short typeHash;
             while ((typeHash = ReadHashID(reader)) != 0)
             {
                 // Get collection item type from hashed type name
-                string typeName = string.Empty;
-                if (listItemPI != null)
-                {
-                    if (GetStringHashCode(listItemPI.PropertyType.Name) == typeHash)
-                    {
-                        typeName = listItemPI.PropertyType.Name;
-                    }
-                    else
-                    {
-                        Assembly assembly = listItemPI.PropertyType.Assembly;
-                        if (assembly != null)
-                        {
-                            // Find all classes derived from this type
-                            assemblyTypes ??= assembly.GetExportedTypes();
-                            foreach (Type type in assemblyTypes)
-                            {
-                                if (type.IsSubclassOf(listItemPI.PropertyType))
-                                {
-                                    if (GetStringHashCode(type.Name) == typeHash)
-                                    {
-                                        typeName = type.Name;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                string typeName = typeInfo.ResolveListItemTypeNameByHash(typeHash);
 
                 // Create new item object
                 string itemName = null;
@@ -2858,39 +2663,31 @@ internal class BinaryFormatSerializer : SerializerBase
             return setPropertiesNumber;
         }
 
-        // Get list of object's properties
-        PropertyInfo[] properties = objectToDeserialize.GetType().GetProperties();
-        if (properties == null)
-        {
-            return setPropertiesNumber;
-        }
-
         // Get property information by reading the ID
-        PropertyInfo pi;
-        while ((pi = ReadPropertyInfo(objectToDeserialize, parent, properties, reader)) != null)
+        bool isRoot = parent is null;
+        PropertySerializationInfo propInfo;
+        while ((propInfo = ReadPropertyInfo(typeInfo, isRoot, reader)) is not null)
         {
             // Read simple properties
-            if (ShouldSerializeAsAttribute(pi, objectToDeserialize))
+            if (propInfo.ShouldSerializeAsAttribute)
             {
-                if (SetPropertyValue(objectToDeserialize, pi, reader, skipElement))
+                if (SetPropertyValue(objectToDeserialize, typeInfo, propInfo, reader, skipElement))
                 {
                     ++setPropertiesNumber;
                 }
             }
             else
             {
-                // Get property descriptor
-                PropertyDescriptor pd = TypeDescriptor.GetProperties(objectToDeserialize)[pi.Name];
-                if (pd != null)
+                if (propInfo.PropertyDescriptor is not null)
                 {
-                    object innerObject = pd.GetValue(objectToDeserialize);
+                    object innerObject = propInfo.GetValue(objectToDeserialize);
 
                     // Deserialize inner item object
-                    setPropertiesNumber += DeserializeObject(innerObject, objectToDeserialize, pi.Name, reader, !IsSerializableContent(pi.Name, objectToDeserialize));
+                    setPropertiesNumber += DeserializeObject(innerObject, objectToDeserialize, propInfo.Name, reader, !IsSerializableContent(propInfo.Name, typeInfo.TypeName));
                 }
                 else if (!IsUnknownAttributeIgnored)
                 {
-                    throw new InvalidOperationException(SR.ExceptionChartSerializerPropertyNameUnknown(pi.Name, objectToDeserialize.GetType().ToString()));
+                    throw new InvalidOperationException(SR.ExceptionChartSerializerPropertyNameUnknown(propInfo.Name, objectToDeserialize.GetType().ToString()));
                 }
             }
         }
@@ -2902,70 +2699,72 @@ internal class BinaryFormatSerializer : SerializerBase
     /// Reads and sets a property of an object.
     /// </summary>
     /// <param name="obj">Object to set.</param>
-    /// <param name="pi">Property information.</param>
+    /// <param name="typeInfo">Cached metadata for <paramref name="obj"/>.</param>
+    /// <param name="propInfo">Cached property metadata.</param>
     /// <param name="reader">Binary reader.</param>
-    /// <param name="skipElement">if set to <c>true</c> the property will not be set.</param>
-    /// <returns>True if property was set.</returns>
+    /// <param name="skipElement">if set to <see langword="true" /> the property will not be set.</param>
+    /// <returns><see langword="true" /> if property was set.</returns>
     [SuppressMessage("Reliability", "CA2000:Dispose objects before losing scope", Justification = "<Pending>")]
-    private bool SetPropertyValue(object obj, PropertyInfo pi, BinaryReader reader, bool skipElement)
+    private bool SetPropertyValue(object obj, TypeSerializationInfo typeInfo, PropertySerializationInfo propInfo, BinaryReader reader, bool skipElement)
     {
-        if (pi != null)
+        if (propInfo is not null)
         {
+            Type propType = propInfo.PropertyType;
             object objValue;
-            if (pi.PropertyType == typeof(bool))
+            if (propType == typeof(bool))
             {
                 objValue = reader.ReadBoolean();
             }
-            else if (pi.PropertyType == typeof(double))
+            else if (propType == typeof(double))
             {
                 objValue = reader.ReadDouble();
             }
-            else if (pi.PropertyType == typeof(string))
+            else if (propType == typeof(string))
             {
                 objValue = reader.ReadString();
             }
-            else if (pi.PropertyType == typeof(int))
+            else if (propType == typeof(int))
             {
                 objValue = reader.ReadInt32();
             }
-            else if (pi.PropertyType == typeof(long))
+            else if (propType == typeof(long))
             {
                 objValue = reader.ReadInt64();
             }
-            else if (pi.PropertyType == typeof(float))
+            else if (propType == typeof(float))
             {
                 objValue = reader.ReadSingle();
             }
-            else if (pi.PropertyType.IsEnum)
+            else if (propType.IsEnum)
             {
                 // Read as string
-                objValue = Enum.Parse(pi.PropertyType, reader.ReadString());
+                objValue = Enum.Parse(propType, reader.ReadString());
             }
-            else if (pi.PropertyType == typeof(byte))
+            else if (propType == typeof(byte))
             {
                 objValue = reader.ReadByte();
             }
-            else if (pi.PropertyType == typeof(Font))
+            else if (propType == typeof(Font))
             {
                 // Read as string
                 objValue = FontFromString(reader.ReadString());
             }
-            else if (pi.PropertyType == typeof(Color))
+            else if (propType == typeof(Color))
             {
                 // Read as int
                 objValue = Color.FromArgb(reader.ReadInt32());
             }
-            else if (pi.PropertyType == typeof(DateTime))
+            else if (propType == typeof(DateTime))
             {
                 // Read as long
                 objValue = new DateTime(reader.ReadInt64());
             }
-            else if (pi.PropertyType == typeof(Size))
+            else if (propType == typeof(Size))
             {
                 // Read as two integers
                 objValue = new Size(reader.ReadInt32(), reader.ReadInt32());
             }
-            else if (pi.PropertyType == typeof(Margins))
+            else if (propType == typeof(Margins))
             {
                 // Read as 4 integers
                 objValue = new Margins(
@@ -2974,7 +2773,7 @@ internal class BinaryFormatSerializer : SerializerBase
                     reader.ReadInt32(),
                     reader.ReadInt32());
             }
-            else if (pi.PropertyType == typeof(double[]))
+            else if (propType == typeof(double[]))
             {
                 // Allocate array
                 double[] array = new double[reader.ReadInt32()];
@@ -2987,7 +2786,7 @@ internal class BinaryFormatSerializer : SerializerBase
 
                 objValue = array;
             }
-            else if (pi.PropertyType == typeof(Color[]))
+            else if (propType == typeof(Color[]))
             {
                 // Allocate array
                 Color[] array = new Color[reader.ReadInt32()];
@@ -3000,7 +2799,7 @@ internal class BinaryFormatSerializer : SerializerBase
 
                 objValue = array;
             }
-            else if (pi.PropertyType == typeof(Image))
+            else if (propType == typeof(Image))
             {
                 // Get image data size
                 int imageSize = reader.ReadInt32();
@@ -3023,10 +2822,10 @@ internal class BinaryFormatSerializer : SerializerBase
             }
 
             // Check if this property is serializable content
-            if (!skipElement && IsSerializableContent(pi.Name, obj))
+            if (!skipElement && IsSerializableContent(propInfo.Name, typeInfo.TypeName))
             {
                 // Set object value
-                pi.SetValue(obj, objValue, null);
+                propInfo.SetValue(obj, objValue);
 
                 return true;
             }
@@ -3036,14 +2835,13 @@ internal class BinaryFormatSerializer : SerializerBase
     }
 
     /// <summary>
-    /// Reads property ID and return property information
+    /// Reads property ID and returns cached property metadata.
     /// </summary>
-    /// <param name="objectToDeserialize">Object to be deserialized.</param>
-    /// <param name="parent">Parent of the deserialized object.</param>
-    /// <param name="properties">List of properties information.</param>
+    /// <param name="typeInfo">Cached metadata for the target object type.</param>
+    /// <param name="isRoot"><see langword="true" /> if deserializing the root object.</param>
     /// <param name="reader">Binary reader.</param>
-    /// <returns>Property information.</returns>
-    private static PropertyInfo ReadPropertyInfo(object objectToDeserialize, object parent, PropertyInfo[] properties, BinaryReader reader)
+    /// <returns>Property metadata or <see langword="null" /> when end tag is reached.</returns>
+    private static PropertySerializationInfo ReadPropertyInfo(TypeSerializationInfo typeInfo, bool isRoot, BinaryReader reader)
     {
         // Read property ID
         short propertyID = ReadHashID(reader);
@@ -3054,38 +2852,9 @@ internal class BinaryFormatSerializer : SerializerBase
             return null;
         }
 
-        // Loop through all properties and check properties IDs (hash code of name)
-        foreach (PropertyInfo pi in properties)
+        if (typeInfo.TryGetPropertyByHash(propertyID, isRoot, out PropertySerializationInfo propInfo))
         {
-            // Skip inherited properties from the root object
-            if (IsChartBaseProperty(objectToDeserialize, parent, pi))
-            {
-                continue;
-            }
-
-            // Check collection
-            if (pi.CanRead && pi.PropertyType.GetInterface("ICollection", true) != null)
-            {
-                if (GetStringHashCode(pi.Name) == propertyID)
-                {
-                    return pi;
-                }
-            }
-
-            // Check public properties with Get and Set methods
-            else if (pi.CanRead && pi.CanWrite)
-            {
-                // Skip indexes
-                if (pi.Name == "Item")
-                {
-                    continue;
-                }
-
-                if (GetStringHashCode(pi.Name) == propertyID)
-                {
-                    return pi;
-                }
-            }
+            return propInfo;
         }
 
         // Property was not found
