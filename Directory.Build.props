@@ -3,6 +3,7 @@
 	<PropertyGroup>
 		<TargetFrameworkClient>net472</TargetFrameworkClient>
 		<TargetFrameworkServer>net6.0-windows;net9.0-windows</TargetFrameworkServer>
+        <TargetFrameworkTests>net9.0-windows</TargetFrameworkTests>
 		<TFmWinVer>7.0</TFmWinVer>
 		<NugetTFm>net6.0-windows$(TFmWinVer);net9.0-windows$(TFmWinVer)</NugetTFm>
 	</PropertyGroup>
