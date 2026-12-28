@@ -17,6 +17,35 @@ using System.Security;
 namespace System.Windows.Forms.DataVisualization.Charting.Utilities;
 
 /// <summary>
+/// Identifies a fast-path XML formatting strategy for a property value.
+/// </summary>
+internal enum FastXmlValueKind : byte
+{
+    /// <summary>Use the resolved <see cref="TypeConverter" /> or <see cref="object.ToString" />.</summary>
+    None = 0,
+    /// <summary>Property value is a <see cref="string" />.</summary>
+    String = 1,
+    /// <summary>Property value is a <see cref="bool" /> without a custom converter.</summary>
+    Boolean = 2,
+    /// <summary>Property value is an <see cref="int" /> without a custom converter.</summary>
+    Int32 = 3,
+    /// <summary>Property value is a <see cref="double" /> using standard invariant formatting.</summary>
+    Double = 4,
+    /// <summary>Property value is a <see cref="float" /> without a custom converter.</summary>
+    Single = 5,
+    /// <summary>Property value is a <see cref="double" /> array using <see cref="DoubleArrayConverter" />.</summary>
+    DoubleArray = 6,
+    /// <summary>Property value is a <see cref="Color" />.</summary>
+    Color = 7,
+    /// <summary>Property value is a <see cref="Color" /> array.</summary>
+    ColorArray = 8,
+    /// <summary>Property value is a <see cref="Font" />.</summary>
+    Font = 9,
+    /// <summary>Property value is an <see cref="Image" />.</summary>
+    Image = 10,
+}
+
+/// <summary>
 /// Cached serialization metadata for a single property of a type.
 /// </summary>
 internal sealed class PropertySerializationInfo
@@ -76,6 +105,8 @@ internal sealed class PropertySerializationInfo
     internal bool CanConvertToString { get; }
     /// <summary>Gets whether the converter supports conversion from a string.</summary>
     internal bool CanConvertFromString { get; }
+    /// <summary>Gets the fast-path XML formatting kind for this property.</summary>
+    internal FastXmlValueKind FastValueKind { get; }
 
     /// <summary>Initializes the cached metadata for a property.</summary>
     /// <param name="ownerType">Type whose property is being described.</param>
@@ -132,6 +163,7 @@ internal sealed class PropertySerializationInfo
         }
 
         ShouldSerializeAsAttribute = ComputeShouldSerializeAsAttribute(pi, Visibility);
+        FastValueKind = ComputeFastValueKind(PropertyType, Converter);
 
         if (!IsIndexer)
         {
@@ -264,6 +296,67 @@ internal sealed class PropertySerializationInfo
         return false;
     }
 
+    /// <summary>Determines the fast-path XML formatting kind for a property type and converter.</summary>
+    /// <param name="propertyType">Declared type of the property.</param>
+    /// <param name="converter">Resolved converter for the property, or <see langword="null" />.</param>
+    /// <returns>The matching <see cref="FastXmlValueKind" />.</returns>
+    private static FastXmlValueKind ComputeFastValueKind(Type propertyType, TypeConverter converter)
+    {
+        if (propertyType == typeof(string))
+        {
+            return FastXmlValueKind.String;
+        }
+
+        if (propertyType == typeof(Font))
+        {
+            return FastXmlValueKind.Font;
+        }
+
+        if (propertyType == typeof(Color))
+        {
+            return FastXmlValueKind.Color;
+        }
+
+        if (propertyType == typeof(Color[]))
+        {
+            return FastXmlValueKind.ColorArray;
+        }
+
+        if (propertyType == typeof(Image))
+        {
+            return FastXmlValueKind.Image;
+        }
+
+        Type converterType = converter?.GetType();
+        if (propertyType == typeof(bool) && (converterType is null || converterType == typeof(BooleanConverter)))
+        {
+            return FastXmlValueKind.Boolean;
+        }
+
+        if (propertyType == typeof(int) && (converterType is null || converterType == typeof(Int32Converter)))
+        {
+            return FastXmlValueKind.Int32;
+        }
+
+        if (propertyType == typeof(double) &&
+            (converterType is null || converterType == typeof(DoubleConverter) || converterType == typeof(DataPointValueConverter)))
+        {
+            return FastXmlValueKind.Double;
+        }
+
+        if (propertyType == typeof(float) && (converterType is null || converterType == typeof(SingleConverter)))
+        {
+            return FastXmlValueKind.Single;
+        }
+
+        if (propertyType == typeof(double[]) && converterType == typeof(DoubleArrayConverter))
+        {
+            return FastXmlValueKind.DoubleArray;
+        }
+
+        return FastXmlValueKind.None;
+    }
+
     /// <summary>Creates a compiled getter for an instance property.</summary>
     /// <param name="ownerType">Type whose property is being described.</param>
     /// <param name="pi">Reflection metadata for the property.</param>
@@ -376,6 +469,10 @@ internal sealed class TypeSerializationInfo
     internal string TypeName { get; }
     /// <summary>Gets the cached metadata for the type's public properties.</summary>
     internal PropertySerializationInfo[] Properties { get; }
+    /// <summary>Gets non-hidden properties serialized as XML attributes in declaration order.</summary>
+    internal PropertySerializationInfo[] XmlAttributeProperties { get; }
+    /// <summary>Gets non-hidden properties serialized as XML child elements in declaration order.</summary>
+    internal PropertySerializationInfo[] XmlChildProperties { get; }
     /// <summary>Gets a factory for the type, or <see langword="null" /> when no suitable constructor is available.</summary>
     internal Func<object> CreateInstance { get; }
 
@@ -391,6 +488,8 @@ internal sealed class TypeSerializationInfo
         bool isChartDerived = typeof(Chart).IsAssignableFrom(type);
 
         PropertySerializationInfo[] props = new PropertySerializationInfo[rawProperties.Length];
+        List<PropertySerializationInfo> xmlAttrProps = new(rawProperties.Length);
+        List<PropertySerializationInfo> xmlChildProps = new();
         Dictionary<string, PropertySerializationInfo> byName = new(rawProperties.Length, StringComparer.Ordinal);
         Dictionary<short, PropertySerializationInfo> byHashForChild = new(rawProperties.Length);
         Dictionary<short, PropertySerializationInfo> byHashForRoot = isChartDerived
@@ -404,6 +503,25 @@ internal sealed class TypeSerializationInfo
             PropertyDescriptor pd = descriptors[pi.Name];
             PropertySerializationInfo propInfo = new(type, pi, pd, isChartBaseForRoot);
             props[i] = propInfo;
+
+            if (!propInfo.IsHidden)
+            {
+                if (propInfo.IsCollection && !propInfo.SerializeICollAsAttribute)
+                {
+                    xmlChildProps.Add(propInfo);
+                }
+                else if (propInfo.CanRead && propInfo.CanWrite && !propInfo.IsItemName)
+                {
+                    if (propInfo.ShouldSerializeAsAttribute)
+                    {
+                        xmlAttrProps.Add(propInfo);
+                    }
+                    else
+                    {
+                        xmlChildProps.Add(propInfo);
+                    }
+                }
+            }
 
             if (!propInfo.IsIndexer)
             {
@@ -427,6 +545,8 @@ internal sealed class TypeSerializationInfo
         }
 
         Properties = props;
+        XmlAttributeProperties = xmlAttrProps.Count > 0 ? xmlAttrProps.ToArray() : [];
+        XmlChildProperties = xmlChildProps.Count > 0 ? xmlChildProps.ToArray() : [];
 
 #if NET8_0_OR_GREATER
         _propertiesByName = byName.ToFrozenDictionary(StringComparer.Ordinal);
@@ -617,6 +737,10 @@ internal static class SerializerMetadataCache
     private static readonly ConcurrentDictionary<(Type ListType, Type ItemType), ListItemAccessor> _listItemAccessorCache = new();
     /// <summary>Namespace prefix used to resolve chart types by name.</summary>
     private static readonly string _chartNamespacePrefix = typeof(Chart).Namespace + ".";
+    /// <summary>Cached names of <see cref="CommonCustomProperties" /> indexed by enum value.</summary>
+    internal static readonly string[] CommonCustomPropertyNames = BuildCommonCustomPropertyNames();
+    /// <summary>Cached <see cref="DataPoint" /> property metadata indexed by <see cref="CommonCustomProperties" /> value.</summary>
+    internal static readonly PropertySerializationInfo[] DataPointCommonCustomProperties = BuildDataPointCommonCustomProperties();
 
     /// <summary>Gets or creates serialization metadata for a type.</summary>
     /// <param name="type">Type whose metadata is requested.</param>
@@ -736,5 +860,47 @@ internal static class SerializerMetadataCache
         }
 
         return null;
+    }
+
+    /// <summary>Builds a lookup table of <see cref="CommonCustomProperties" /> names indexed by enum value.</summary>
+    /// <returns>The indexed array of property names.</returns>
+    private static string[] BuildCommonCustomPropertyNames()
+    {
+        CommonCustomProperties[] values = Enum.GetValues<CommonCustomProperties>();
+        int max = 0;
+        for (int i = 0; i < values.Length; i++)
+        {
+            int val = (int)values[i];
+            if (val > max)
+            {
+                max = val;
+            }
+        }
+
+        string[] names = new string[max + 1];
+        for (int i = 0; i < values.Length; i++)
+        {
+            names[(int)values[i]] = values[i].ToString();
+        }
+
+        return names;
+    }
+
+    /// <summary>Builds a lookup table of <see cref="DataPoint" /> property metadata indexed by <see cref="CommonCustomProperties" /> value.</summary>
+    /// <returns>The indexed array of property metadata.</returns>
+    private static PropertySerializationInfo[] BuildDataPointCommonCustomProperties()
+    {
+        TypeSerializationInfo dpInfo = GetTypeInfo(typeof(DataPoint));
+        string[] names = CommonCustomPropertyNames;
+        PropertySerializationInfo[] props = new PropertySerializationInfo[names.Length];
+        for (int i = 0; i < names.Length; i++)
+        {
+            if (names[i] is not null && dpInfo.TryGetProperty(names[i], out PropertySerializationInfo prop))
+            {
+                props[i] = prop;
+            }
+        }
+
+        return props;
     }
 }

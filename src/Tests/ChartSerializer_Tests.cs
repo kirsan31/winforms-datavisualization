@@ -2,7 +2,9 @@ using System;
 using System.ComponentModel;
 using System.Drawing;
 using System.Drawing.Imaging;
+using System.Globalization;
 using System.IO;
+using System.Text;
 using System.Windows.Forms.DataVisualization.Charting;
 using System.Xml;
 
@@ -10,12 +12,17 @@ using Xunit;
 
 namespace Tests;
 
+[Collection("ChartTests")]
 public sealed class ChartSerializer_Tests
 {
     private sealed class DerivedChart : Chart
     {
         [DefaultValue("")]
         public string CustomChartTag { get; set; } = string.Empty;
+    }
+
+    private sealed class DerivedDataPoint : DataPoint
+    {
     }
 
     private static Bitmap CreatePngBackedBitmap()
@@ -651,5 +658,361 @@ public sealed class ChartSerializer_Tests
         Assert.Equal("MyDerivedValue", loadedBin.CustomChartTag);
         Assert.Equal(Color.Beige.ToArgb(), loadedBin.BackColor.ToArgb());
         Assert.NotEqual("BaseControlText", loadedBin.Text);
+    }
+
+    [Fact]
+    public void Xml_Save_AllFourOverloads_MatchFormatAndRoundTrip()
+    {
+        using Chart source = CreateRichChart(extraPoints: 3, includeImage: false);
+
+        // 1. TextWriter: emits XML declaration
+        string textWriterXml;
+        using (StringWriter sw = new())
+        {
+            source.Serializer.Save(sw);
+            textWriterXml = sw.ToString();
+        }
+
+        Assert.StartsWith("<?xml version=\"1.0\" encoding=\"utf-16\"?>", textWriterXml, StringComparison.Ordinal);
+
+        // 2. Stream: UTF-8 without BOM, no XML declaration, Position reset to 0
+        byte[] streamBytes;
+        using (MemoryStream ms = new())
+        {
+            source.Serializer.Save(ms);
+            Assert.Equal(0, ms.Position);
+            Assert.True(ms.Length > 0);
+            streamBytes = ms.ToArray();
+        }
+
+        Assert.Equal((byte)'<', streamBytes[0]);
+        Assert.StartsWith("<Chart", Encoding.UTF8.GetString(streamBytes), StringComparison.Ordinal);
+
+        // 3. File: UTF-8 without BOM, no XML declaration, identical to Stream output
+        string tempFile = Path.Combine(Path.GetTempPath(), $"chart_ser_test_{Guid.NewGuid():N}.xml");
+        try
+        {
+            source.Serializer.Save(tempFile);
+            byte[] fileBytes = File.ReadAllBytes(tempFile);
+            Assert.Equal(streamBytes, fileBytes);
+
+            using Chart fromFile = new();
+            fromFile.Serializer.Load(tempFile);
+            AssertRichChartMatches(fromFile, expectedSeries1Points: 6, isBinary: false, expectImage: false);
+        }
+        finally
+        {
+            if (File.Exists(tempFile))
+            {
+                File.Delete(tempFile);
+            }
+        }
+
+        // 4. XmlWriter (from Start state): emits XML declaration and matches TextWriter output
+        StringBuilder xwSb = new();
+        XmlWriterSettings xwSettings = new() { Indent = true, IndentChars = "  ", OmitXmlDeclaration = false };
+        using (XmlWriter xw = XmlWriter.Create(xwSb, xwSettings))
+        {
+            source.Serializer.Save(xw);
+        }
+
+        Assert.Equal(textWriterXml, xwSb.ToString());
+
+        // 5. XmlWriter (nested inside an already open element): does not throw or emit declaration
+        StringBuilder nestedSb = new();
+        using (XmlWriter nestedWriter = XmlWriter.Create(nestedSb, new XmlWriterSettings { OmitXmlDeclaration = true }))
+        {
+            nestedWriter.WriteStartElement("Wrapper");
+            source.Serializer.Save(nestedWriter);
+            nestedWriter.WriteEndElement();
+        }
+
+        XmlDocument nestedDoc = new();
+        nestedDoc.LoadXml(nestedSb.ToString());
+        Assert.Equal("Wrapper", nestedDoc.DocumentElement!.Name);
+        Assert.NotNull(nestedDoc.SelectSingleNode("/Wrapper/Chart"));
+
+        using Chart fromStream = new();
+        using (MemoryStream loadMs = new(streamBytes))
+        {
+            fromStream.Serializer.Load(loadMs);
+        }
+
+        AssertRichChartMatches(fromStream, expectedSeries1Points: 6, isBinary: false, expectImage: false);
+    }
+
+    [Fact]
+    public void Xml_EmptyChart_WritesRootOnly_WithoutEmptyChildren()
+    {
+        using Chart empty = new();
+        string xml = SaveToXmlString(empty);
+
+        XmlDocument doc = new();
+        doc.LoadXml(xml);
+        Assert.Equal("Chart", doc.DocumentElement!.Name);
+        Assert.Empty(doc.DocumentElement.Attributes);
+        Assert.False(doc.DocumentElement.HasChildNodes);
+    }
+
+    [Fact]
+    public void Xml_LazyPendingStack_HandlesDeepNestedEmptySiblingsBeforeNonEmptyDescendant()
+    {
+        using Chart chart = new();
+        // Exclude ChartArea.Name so ChartAreas -> ChartArea -> AxisY2 all stay pending (savedPendingCount > 0)
+        // until AxisY2.MajorGrid flushes the pending stack.
+        chart.Serializer.NonSerializableContent = "ChartArea.Name";
+
+        ChartArea area = new();
+        area.AxisY2.MajorGrid.Interval = 50d;
+        chart.ChartAreas.Add(area);
+        // Add an entirely empty second ChartArea (must be omitted)
+        chart.ChartAreas.Add(new ChartArea());
+        // Add a third non-empty ChartArea after the deep pending branch so any missing WriteEndElement misnests it inside AxisY2/ChartArea
+        chart.ChartAreas.Add(new ChartArea { BackColor = Color.Ivory });
+        chart.Titles.Add(new Title());
+        chart.Legends.Add(new Legend("L1") { Docking = Docking.Bottom });
+
+        string xml = SaveToXmlString(chart);
+        XmlDocument doc = new();
+        doc.LoadXml(xml);
+
+        // Deep descendant must flush ChartAreas -> ChartArea -> AxisY2 -> MajorGrid properly
+        XmlNode? majorGrid = doc.SelectSingleNode("/Chart/ChartAreas/ChartArea/AxisY2/MajorGrid");
+        Assert.NotNull(majorGrid);
+        Assert.Equal("50", majorGrid!.Attributes?["Interval"]?.Value);
+
+        // Both non-empty ChartAreas must be direct siblings under /Chart/ChartAreas (middle empty one omitted)
+        XmlNodeList? areas = doc.SelectNodes("/Chart/ChartAreas/ChartArea");
+        Assert.NotNull(areas);
+        Assert.Equal(2, areas!.Count);
+        Assert.Equal("Ivory", areas[1]!.Attributes?["BackColor"]?.Value);
+
+        // Following sibling collection must be a direct child of /Chart (proves AxisY2/ChartArea/ChartAreas were closed)
+        XmlNode? legend = doc.SelectSingleNode("/Chart/Legends/Legend[@Name='L1']");
+        Assert.NotNull(legend);
+        Assert.Equal("Bottom", legend!.Attributes?["Docking"]?.Value);
+
+        // Empty sibling axes and empty child collections must not be emitted
+        Assert.Null(doc.SelectSingleNode("/Chart/ChartAreas/ChartArea/AxisX"));
+        Assert.Null(doc.SelectSingleNode("/Chart/ChartAreas/ChartArea/AxisY"));
+        Assert.Null(doc.SelectSingleNode("/Chart/ChartAreas/ChartArea/Position"));
+
+        // Verify valid XML round-trip
+        using Chart loaded = new();
+        LoadFromXmlString(loaded, xml);
+        Assert.Equal(50d, loaded.ChartAreas[0].AxisY2.MajorGrid.Interval);
+        Assert.Equal(Docking.Bottom, loaded.Legends["L1"].Docking);
+    }
+
+    [Fact]
+    public void Xml_And_Binary_FilteredDataPoints_OmitEmptyPointsAndCollection()
+    {
+        using Chart chart = new();
+        Series series = new("S1");
+        series.Points.Add(new DataPoint(1d, 10d) { Label = "A", Color = Color.Red });
+        series.Points.Add(new DataPoint(2d, 20d) { IsEmpty = true });
+        chart.Series.Add(series);
+
+        chart.Serializer.NonSerializableContent = "DataPoint.*";
+
+        string xml = SaveToXmlString(chart);
+        XmlDocument doc = new();
+        doc.LoadXml(xml);
+        Assert.Null(doc.SelectSingleNode("//DataPoint"));
+        Assert.Null(doc.SelectSingleNode("//Points"));
+
+        using Chart loadedXml = new();
+        LoadFromXmlString(loadedXml, xml);
+        Assert.Single(loadedXml.Series);
+        Assert.Empty(loadedXml.Series[0].Points);
+
+        byte[] binary = SaveToBinaryBytes(chart);
+        using Chart loadedBin = new();
+        LoadFromBinaryBytes(loadedBin, binary);
+        Assert.Single(loadedBin.Series);
+        Assert.Empty(loadedBin.Series[0].Points);
+    }
+
+    [Fact]
+    public void Xml_TemplateMode_OmitsDefaultCollectionItem_AndPreservesNonDefaultIndex()
+    {
+        using Chart source = new();
+        // Item 0 has only Name (skipped in template mode) -> must be omitted completely
+        source.Series.Add(new Series("DefaultOnly"));
+        // Item 1 has non-default Color -> must be serialized with _Template_="1"
+        source.Series.Add(new Series("Styled") { Color = Color.ForestGreen });
+        source.Serializer.IsTemplateMode = true;
+
+        string xml = SaveToXmlString(source);
+        XmlDocument doc = new();
+        doc.LoadXml(xml);
+
+        XmlNodeList? seriesNodes = doc.SelectNodes("/Chart/Series/Series");
+        Assert.NotNull(seriesNodes);
+        Assert.Single(seriesNodes!);
+        Assert.Equal("1", seriesNodes![0]!.Attributes?["_Template_"]?.Value);
+        Assert.Equal("ForestGreen", seriesNodes[0]!.Attributes?["Color"]?.Value);
+        Assert.Null(seriesNodes[0]!.Attributes?["Name"]);
+    }
+
+    [Fact]
+    public void Xml_And_Binary_LongYValuesArray_AndSpecialDoubles_RoundTrip()
+    {
+        double[] longValues = new double[32];
+        for (int i = 0; i < longValues.Length; i++)
+        {
+            longValues[i] = (i + 1) * 123456789.123456d;
+        }
+
+        double[] specialValues = [1e-10, 1e20, double.NaN, double.PositiveInfinity, double.NegativeInfinity];
+
+        using Chart source = new();
+        Series s = new("LongY") { YValuesPerPoint = 32 };
+        s.Points.Add(new DataPoint(1.5d, longValues));
+        s.Points.Add(new DataPoint(2.5d, specialValues));
+        source.Series.Add(s);
+
+        // XML round-trip (exercises FormatBuffer flush in WriteDoubleArrayAttribute and Span parsing in DoubleArrayConverter)
+        string xml = SaveToXmlString(source);
+        XmlDocument doc = new();
+        doc.LoadXml(xml);
+        XmlNodeList? points = doc.SelectNodes("//DataPoint");
+        Assert.NotNull(points);
+        Assert.Equal(2, points!.Count);
+        Assert.True(points[0]!.Attributes!["YValues"]!.Value.Length > 256);
+
+        using Chart loadedXml = new();
+        LoadFromXmlString(loadedXml, xml);
+        Assert.Equal(longValues, loadedXml.Series["LongY"].Points[0].YValues);
+        double[] xmlSpecial = loadedXml.Series["LongY"].Points[1].YValues;
+        Assert.Equal(1e-10, xmlSpecial[0]);
+        Assert.Equal(1e20, xmlSpecial[1]);
+        Assert.True(double.IsNaN(xmlSpecial[2]));
+        Assert.True(double.IsPositiveInfinity(xmlSpecial[3]));
+        Assert.True(double.IsNegativeInfinity(xmlSpecial[4]));
+
+        // Binary round-trip
+        byte[] binary = SaveToBinaryBytes(source);
+        using Chart loadedBin = new();
+        LoadFromBinaryBytes(loadedBin, binary);
+        Assert.Equal(longValues, loadedBin.Series["LongY"].Points[0].YValues);
+        double[] binSpecial = loadedBin.Series["LongY"].Points[1].YValues;
+        Assert.Equal(1e-10, binSpecial[0]);
+        Assert.Equal(1e20, binSpecial[1]);
+        Assert.True(double.IsNaN(binSpecial[2]));
+        Assert.True(double.IsPositiveInfinity(binSpecial[3]));
+        Assert.True(double.IsNegativeInfinity(binSpecial[4]));
+    }
+
+    [Fact]
+    public void Xml_And_Binary_AllColorKinds_AndColorArrayConverter_RoundTrip()
+    {
+        Color named = Color.Crimson;
+        Color opaqueRgb = Color.FromArgb(10, 20, 30);
+        Color translucentArgb = Color.FromArgb(128, 40, 50, 60);
+
+        // Direct ColorArrayConverter checks including Color.Empty at middle and end
+        Color[] mixed = [named, Color.Empty, opaqueRgb, translucentArgb];
+        string encoded = ColorArrayConverter.ColorArrayToString(mixed);
+        Assert.Equal("Crimson; ; 10, 20, 30; 128, 40, 50, 60", encoded);
+
+        Color[] decoded = ColorArrayConverter.StringToColorArray(encoded);
+        Assert.Equal(4, decoded.Length);
+        Assert.Equal(named, decoded[0]);
+        Assert.True(decoded[1].IsEmpty);
+        Assert.Equal(opaqueRgb.ToArgb(), decoded[2].ToArgb());
+        Assert.Equal(translucentArgb.ToArgb(), decoded[3].ToArgb());
+        Assert.Empty(ColorArrayConverter.StringToColorArray(string.Empty));
+        Assert.Equal(string.Empty, ColorArrayConverter.ColorArrayToString([]));
+
+        // Full Chart XML + Binary round-trip with named, RGB and ARGB colors on Chart and DataPoint
+        using Chart source = new()
+        {
+            BackColor = opaqueRgb,
+            BorderlineColor = translucentArgb,
+            Palette = ChartColorPalette.None,
+            PaletteCustomColors = [named, opaqueRgb, translucentArgb]
+        };
+        Series s = new("Colors");
+        s.Points.Add(new DataPoint(1d, 5d) { Color = opaqueRgb, MarkerColor = translucentArgb });
+        s.Points.Add(new DataPoint(2d, 6d) { Color = named });
+        source.Series.Add(s);
+
+        string xml = SaveToXmlString(source);
+        XmlDocument doc = new();
+        doc.LoadXml(xml);
+        Assert.Equal("10, 20, 30", doc.DocumentElement!.Attributes["BackColor"]?.Value);
+        Assert.Equal("128, 40, 50, 60", doc.DocumentElement.Attributes["BorderlineColor"]?.Value);
+        Assert.Equal("Crimson; 10, 20, 30; 128, 40, 50, 60", doc.DocumentElement.Attributes["PaletteCustomColors"]?.Value);
+
+        using Chart loadedXml = new();
+        LoadFromXmlString(loadedXml, xml);
+        Assert.Equal(opaqueRgb.ToArgb(), loadedXml.BackColor.ToArgb());
+        Assert.Equal(translucentArgb.ToArgb(), loadedXml.BorderlineColor.ToArgb());
+        Assert.Equal(3, loadedXml.PaletteCustomColors.Length);
+        Assert.Equal(opaqueRgb.ToArgb(), loadedXml.Series["Colors"].Points[0].Color.ToArgb());
+        Assert.Equal(translucentArgb.ToArgb(), loadedXml.Series["Colors"].Points[0].MarkerColor.ToArgb());
+        Assert.Equal(named, loadedXml.Series["Colors"].Points[1].Color);
+
+        byte[] binary = SaveToBinaryBytes(source);
+        using Chart loadedBin = new();
+        LoadFromBinaryBytes(loadedBin, binary);
+        Assert.Equal(opaqueRgb.ToArgb(), loadedBin.BackColor.ToArgb());
+        Assert.Equal(translucentArgb.ToArgb(), loadedBin.BorderlineColor.ToArgb());
+        Assert.Equal(opaqueRgb.ToArgb(), loadedBin.Series["Colors"].Points[0].Color.ToArgb());
+        Assert.Equal(translucentArgb.ToArgb(), loadedBin.Series["Colors"].Points[0].MarkerColor.ToArgb());
+    }
+
+    [Fact]
+    public void DoubleArrayConverter_ConvertToAndFrom_HandlesEmptySingleMultipleAndOverflowArrays()
+    {
+        DoubleArrayConverter converter = new();
+
+        Assert.Equal(string.Empty, converter.ConvertTo(null, CultureInfo.InvariantCulture, Array.Empty<double>(), typeof(string)));
+        Assert.Equal("42.5", converter.ConvertTo(null, CultureInfo.InvariantCulture, new[] { 42.5d }, typeof(string)));
+        Assert.Equal("1.5,2.25,-3.75", converter.ConvertTo(null, CultureInfo.InvariantCulture, new[] { 1.5d, 2.25d, -3.75d }, typeof(string)));
+
+        double[] longArr = new double[50];
+        for (int i = 0; i < longArr.Length; i++)
+        {
+            longArr[i] = i * 98765.4321d;
+        }
+
+        string? serialized = Assert.IsType<string>(converter.ConvertTo(null, CultureInfo.InvariantCulture, longArr, typeof(string)));
+        Assert.True(serialized.Length > 256);
+
+        double[]? deserialized = Assert.IsType<double[]>(converter.ConvertFrom(null, CultureInfo.InvariantCulture, serialized));
+        Assert.Equal(longArr, deserialized);
+    }
+
+    [Fact]
+    public void Xml_And_Binary_DerivedDataPoint_SerializesProperties()
+    {
+        using Chart source = new();
+        Series s = new("DerivedPts");
+        DerivedDataPoint dp = new()
+        {
+            XValue = 7.5d,
+            YValues = [11.25d],
+            Color = Color.FromArgb(10, 20, 30),
+            Label = "Derived",
+            CustomProperties = "Exploded=True"
+        };
+        s.Points.Add(dp);
+        source.Series.Add(s);
+
+        string xml = SaveToXmlString(source);
+        XmlDocument doc = new();
+        doc.LoadXml(xml);
+        XmlNode? dpNode = doc.SelectSingleNode("//DerivedDataPoint");
+        Assert.NotNull(dpNode);
+        Assert.Equal("7.5", dpNode!.Attributes?["XValue"]?.Value);
+        Assert.Equal("11.25", dpNode.Attributes?["YValues"]?.Value);
+        Assert.Equal("10, 20, 30", dpNode.Attributes?["Color"]?.Value);
+        Assert.Equal("Derived", dpNode.Attributes?["Label"]?.Value);
+        Assert.Equal("Exploded=True", dpNode.Attributes?["CustomProperties"]?.Value);
+
+        byte[] binary = SaveToBinaryBytes(source);
+        Assert.NotEmpty(binary);
     }
 }

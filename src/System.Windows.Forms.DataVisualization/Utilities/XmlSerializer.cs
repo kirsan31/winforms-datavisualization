@@ -33,6 +33,7 @@
 //  "*.BackColor".
 //
 
+using System.Buffers;
 using System.Collections;
 using System.Collections.Generic;
 using System.ComponentModel;
@@ -1133,6 +1134,127 @@ internal class XmlFormatSerializer : SerializerBase
 
     #region Serialization private methods
 
+    private static readonly UTF8Encoding s_utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+    private static readonly XmlWriterSettings s_streamWriterSettings = new()
+    {
+        Indent = true,
+        IndentChars = "  ",
+        OmitXmlDeclaration = true,
+        Encoding = s_utf8NoBom,
+        CloseOutput = false
+    };
+    private static readonly XmlWriterSettings s_fileWriterSettings = new()
+    {
+        Indent = true,
+        IndentChars = "  ",
+        OmitXmlDeclaration = true,
+        Encoding = s_utf8NoBom,
+        CloseOutput = true
+    };
+    private static readonly XmlWriterSettings s_textWriterSettings = new()
+    {
+        Indent = true,
+        IndentChars = "  ",
+        OmitXmlDeclaration = false,
+        CloseOutput = false
+    };
+
+    private const int TemplateNone = -2;
+    private const int TemplateAll = -1;
+
+    private readonly struct PendingElement
+    {
+        internal readonly string ElementName;
+        internal readonly int TemplateIndex;
+
+        internal PendingElement(string elementName, int templateIndex)
+        {
+            ElementName = elementName;
+            TemplateIndex = templateIndex;
+        }
+    }
+
+    private ref struct XmlWriteState
+    {
+        internal readonly XmlWriter Writer;
+        internal char[] FormatBuffer;
+        private PendingElement[] _pending;
+        internal int PendingCount;
+
+        internal XmlWriteState(XmlWriter writer)
+        {
+            Writer = writer;
+            FormatBuffer = ArrayPool<char>.Shared.Rent(256);
+            _pending = ArrayPool<PendingElement>.Shared.Rent(16);
+            PendingCount = 0;
+        }
+
+        internal void PushPending(string elementName, int templateIndex)
+        {
+            if (PendingCount == _pending.Length)
+            {
+                PendingElement[] larger = ArrayPool<PendingElement>.Shared.Rent(_pending.Length * 2);
+                Array.Copy(_pending, larger, PendingCount);
+                ArrayPool<PendingElement>.Shared.Return(_pending, clearArray: true);
+                _pending = larger;
+            }
+
+            _pending[PendingCount++] = new PendingElement(elementName, templateIndex);
+        }
+
+        internal void FlushPending()
+        {
+            int count = PendingCount;
+            if (count == 0)
+            {
+                return;
+            }
+
+            PendingCount = 0;
+            for (int i = 0; i < count; i++)
+            {
+                WriteStartWithTemplate(_pending[i].ElementName, _pending[i].TemplateIndex);
+            }
+        }
+
+        internal void WriteStartWithTemplate(string elementName, int templateIndex)
+        {
+            Writer.WriteStartElement(elementName);
+            if (templateIndex == TemplateAll)
+            {
+                Writer.WriteAttributeString("_Template_", "All");
+            }
+            else if (templateIndex >= 0)
+            {
+                if (templateIndex.TryFormat(FormatBuffer, out int written, default, CultureInfo.InvariantCulture))
+                {
+                    Writer.WriteStartAttribute("_Template_");
+                    Writer.WriteChars(FormatBuffer, 0, written);
+                    Writer.WriteEndAttribute();
+                }
+                else
+                {
+                    Writer.WriteAttributeString("_Template_", templateIndex.ToString(CultureInfo.InvariantCulture));
+                }
+            }
+        }
+
+        internal void Dispose()
+        {
+            if (FormatBuffer is not null)
+            {
+                ArrayPool<char>.Shared.Return(FormatBuffer);
+                FormatBuffer = null;
+            }
+
+            if (_pending is not null)
+            {
+                ArrayPool<PendingElement>.Shared.Return(_pending, clearArray: true);
+                _pending = null;
+            }
+        }
+    }
+
     /// <summary>
     /// Serialize specified object into different types of writers using XML format.
     /// Here is what is serialized in the object:
@@ -1151,89 +1273,84 @@ internal class XmlFormatSerializer : SerializerBase
         string writerStr = writer as string;
 
         // Check input parameters
-        if (objectToSerialize == null)
+        if (objectToSerialize is null)
         {
             throw new ArgumentNullException(nameof(objectToSerialize));
         }
 
-        if (writer == null)
+        if (writer is null)
         {
             throw new ArgumentNullException(nameof(writer));
         }
 
-        if (stream == null && textWriter == null && xmlWriter == null && writerStr == null)
+        if (stream is null && textWriter is null && xmlWriter is null && writerStr is null)
         {
             throw new ArgumentException(SR.ExceptionChartSerializerWriterObjectInvalid, nameof(writer));
         }
 
-        // Create XML document
-        XmlDocument xmlDocument = new XmlDocument();
-
-        // Create document fragment
-        XmlDocumentFragment docFragment = xmlDocument.CreateDocumentFragment();
-
-        // Serialize object
-        SerializeObject(objectToSerialize, null, GetObjectName(objectToSerialize), docFragment, xmlDocument);
-
-        // Append document fragment
-        xmlDocument.AppendChild(docFragment);
-
-        // Remove empty child nodes
-        RemoveEmptyChildNodes(xmlDocument);
-
-        // Save XML document into the writer
-        if (stream != null)
+        // Stream directly to XmlWriter without building an intermediate XmlDocument
+        if (stream is not null)
         {
-            xmlDocument.Save(stream);
+            using (XmlWriter xw = XmlWriter.Create(stream, s_streamWriterSettings))
+            {
+                SerializeToXmlWriter(objectToSerialize, xw);
+            }
 
             // Flush stream and seek to the beginning
             stream.Flush();
             stream.Seek(0, SeekOrigin.Begin);
+            return;
         }
 
-        if (writerStr != null)
+        if (writerStr is not null)
         {
-            xmlDocument.Save(writerStr);
+            using XmlWriter xw = XmlWriter.Create(writerStr, s_fileWriterSettings);
+            SerializeToXmlWriter(objectToSerialize, xw);
+            return;
         }
 
-        if (xmlWriter != null)
+        if (xmlWriter is not null)
         {
-            xmlDocument.Save(xmlWriter);
+            if (xmlWriter.WriteState == WriteState.Start)
+            {
+                xmlWriter.WriteStartDocument();
+            }
+
+            SerializeToXmlWriter(objectToSerialize, xmlWriter);
+            xmlWriter.Flush();
+            return;
         }
 
-        if (textWriter != null)
+        if (textWriter is not null)
         {
-            xmlDocument.Save(textWriter);
+            using XmlWriter xw = XmlWriter.Create(textWriter, s_textWriterSettings);
+            SerializeToXmlWriter(objectToSerialize, xw);
+        }
+    }
+
+    private void SerializeToXmlWriter(object objectToSerialize, XmlWriter xmlWriter)
+    {
+        XmlWriteState state = new(xmlWriter);
+        try
+        {
+            SerializeObjectCore(objectToSerialize, parent: null, GetObjectName(objectToSerialize), parentPropInfo: null, isRoot: true, TemplateNone, ref state);
+        }
+        finally
+        {
+            state.Dispose();
         }
     }
 
     private static readonly TypeSerializationInfo s_dataPointTypeInfo = SerializerMetadataCache.GetTypeInfo(typeof(DataPoint));
-    private static readonly PropertySerializationInfo s_dpXValueProp = s_dataPointTypeInfo.TryGetProperty("XValue", out PropertySerializationInfo p) ? p : null;
-    private static readonly PropertySerializationInfo s_dpYValuesProp = s_dataPointTypeInfo.TryGetProperty("YValues", out PropertySerializationInfo p) ? p : null;
-    private static readonly PropertySerializationInfo s_dpIsEmptyProp = s_dataPointTypeInfo.TryGetProperty("IsEmpty", out PropertySerializationInfo p) ? p : null;
-    private static readonly PropertySerializationInfo s_dpCustomPropertiesProp = s_dataPointTypeInfo.TryGetProperty("CustomProperties", out PropertySerializationInfo p) ? p : null;
 
-    /// <summary>
-    /// Serialize specified object into the XML format.
-    /// Method is called recursively to serialize child objects.
-    /// </summary>
-    /// <param name="objectToSerialize">Object to be serialized.</param>
-    /// <param name="parent">Parent of the serialized object.</param>
-    /// <param name="elementName">Object element name.</param>
-    /// <param name="xmlParentNode">The XmlNode of the parent object to serialize the data in.</param>
-    /// <param name="xmlDocument">The XmlDocument the parent node belongs to.</param>
-    protected virtual void SerializeObject(object objectToSerialize, object parent, string elementName, XmlNode xmlParentNode, XmlDocument xmlDocument)
-    {
-        PropertySerializationInfo parentPropInfo = null;
-        if (parent is not null)
-        {
-            SerializerMetadataCache.GetTypeInfo(parent.GetType()).TryGetProperty(elementName, out parentPropInfo);
-        }
-
-        SerializeObjectCore(objectToSerialize, parent, elementName, parentPropInfo, xmlParentNode, xmlDocument);
-    }
-
-    private void SerializeObjectCore(object objectToSerialize, object parent, string elementName, PropertySerializationInfo parentPropInfo, XmlNode xmlParentNode, XmlDocument xmlDocument)
+    private void SerializeObjectCore(
+        object objectToSerialize,
+        object parent,
+        string elementName,
+        PropertySerializationInfo parentPropInfo,
+        bool isRoot,
+        int templateIndex,
+        ref XmlWriteState state)
     {
         // Check input parameters
         if (objectToSerialize is null)
@@ -1250,151 +1367,416 @@ internal class XmlFormatSerializer : SerializerBase
         // Check if object is a collection
         if (objectToSerialize is ICollection)
         {
-            // Serialize collection
-            SerializeCollection(objectToSerialize, elementName, xmlParentNode, xmlDocument);
+            SerializeCollectionCore(objectToSerialize, elementName, isRoot, ref state);
             return;
         }
 
-        // Create object element inside the parents node
-        XmlNode xmlNode = xmlDocument.CreateElement(elementName);
-        xmlParentNode.AppendChild(xmlNode);
-
-        // Write template data into collection items
-        bool templateListItem = false;
-        if (this.IsTemplateMode && parent is IList parentList)
+        // Resolve template metadata for collection items
+        if (templateIndex == TemplateNone && this.IsTemplateMode && parent is IList parentList)
         {
-            // Create "_Template_" attribute
-            XmlAttribute attrib = xmlDocument.CreateAttribute("_Template_");
-
-            // Check number of items in collection
-            if (parentList.Count == 1)
-            {
-                // If only one item in collection, set "All" value.
-                // This means that style of this object should be applied to all
-                // existing items of the collection.
-                attrib.Value = "All";
-            }
-            else
-            {
-                // If there is more than one item, use it's index.
-                // When loading, style of these items will be applied to existing
-                // items in collection in the loop.
-                int itemIndex = parentList.IndexOf(objectToSerialize);
-                attrib.Value = itemIndex.ToString(CultureInfo.InvariantCulture);
-            }
-
-            // Add "_Template_" attribute into the XML node
-            xmlNode.Attributes.Append(attrib);
-            templateListItem = true;
+            templateIndex = parentList.Count == 1 ? TemplateAll : parentList.IndexOf(objectToSerialize);
         }
 
-        // Retrieve cached properties metadata of the object
+        bool templateListItem = templateIndex != TemplateNone;
         TypeSerializationInfo typeInfo = SerializerMetadataCache.GetTypeInfo(objectToSerialize.GetType());
-        bool isRoot = parent is null;
-        foreach (PropertySerializationInfo prop in typeInfo.Properties)
+
+        bool elementOpened = false;
+        if (isRoot)
         {
-            // Skip "Name" property from collection items in template mode
+            state.WriteStartWithTemplate(elementName, templateIndex);
+            elementOpened = true;
+        }
+
+        // Serialize attributes first so streaming XmlWriter writes attributes before child elements
+        PropertySerializationInfo[] attrProps = typeInfo.XmlAttributeProperties;
+        for (int i = 0; i < attrProps.Length; i++)
+        {
+            PropertySerializationInfo prop = attrProps[i];
+
             if (templateListItem && prop.IsNameProperty)
             {
                 continue;
             }
 
-            // Skip inherited properties from the root object
             if (isRoot && prop.IsChartBasePropertyForRoot)
             {
                 continue;
             }
 
-            // Check if this property is serializable content
             if (!IsSerializableContent(prop.Name, typeInfo.TypeName))
             {
                 continue;
             }
 
-            // Serialize collection
-            if (prop.IsCollection && !prop.SerializeICollAsAttribute)
+            object propValue = prop.GetValue(objectToSerialize);
+            if (propValue is null)
             {
-                // Check if SerializationVisibilityAttribute is set or "ShouldSerialize" returns false
-                if (!prop.IsHidden && prop.ShouldSerialize(objectToSerialize))
-                {
-                    SerializeCollection(prop.GetValue(objectToSerialize), prop.Name, xmlNode, xmlDocument);
-                }
+                continue;
             }
 
-            // Serialize public properties with Get and Set methods
-            else if (prop.CanRead && prop.CanWrite)
+            if (prop.HasDefaultValue)
             {
-                // Skip indexes
-                if (prop.IsItemName)
+                if (propValue.Equals(prop.DefaultValue))
+                {
+                    continue;
+                }
+            }
+            else if (!prop.ShouldSerialize(objectToSerialize))
+            {
+                continue;
+            }
+
+            if (!elementOpened)
+            {
+                state.FlushPending();
+                state.WriteStartWithTemplate(elementName, templateIndex);
+                elementOpened = true;
+            }
+
+            WriteXmlAttribute(prop.Name, propValue, prop, ref state);
+        }
+
+        // Serialize child collections and nested objects lazily
+        PropertySerializationInfo[] childProps = typeInfo.XmlChildProperties;
+        if (childProps.Length > 0)
+        {
+            int savedPendingCount = 0;
+            if (!elementOpened)
+            {
+                savedPendingCount = state.PendingCount;
+                state.PushPending(elementName, templateIndex);
+            }
+
+            for (int i = 0; i < childProps.Length; i++)
+            {
+                PropertySerializationInfo prop = childProps[i];
+
+                if (templateListItem && prop.IsNameProperty)
                 {
                     continue;
                 }
 
-                // Check if an object should be serialized as a property or as a class
-                if (prop.ShouldSerializeAsAttribute)
+                if (isRoot && prop.IsChartBasePropertyForRoot)
                 {
-                    // Serialize property
-                    SerializePropertyCore(prop.GetValue(objectToSerialize), objectToSerialize, prop, xmlNode, xmlDocument);
+                    continue;
+                }
+
+                if (!IsSerializableContent(prop.Name, typeInfo.TypeName))
+                {
+                    continue;
+                }
+
+                if (prop.IsCollection && !prop.SerializeICollAsAttribute)
+                {
+                    if (prop.ShouldSerialize(objectToSerialize))
+                    {
+                        SerializeCollectionCore(prop.GetValue(objectToSerialize), prop.Name, isRoot: false, ref state);
+                    }
                 }
                 else
                 {
-                    // Serialize inner object
-                    SerializeObjectCore(prop.GetValue(objectToSerialize), objectToSerialize, prop.Name, prop, xmlNode, xmlDocument);
+                    SerializeObjectCore(prop.GetValue(objectToSerialize), objectToSerialize, prop.Name, prop, isRoot: false, TemplateNone, ref state);
+                }
+            }
+
+            if (!elementOpened)
+            {
+                if (state.PendingCount <= savedPendingCount)
+                {
+                    elementOpened = true;
+                }
+                else
+                {
+                    state.PendingCount = savedPendingCount;
                 }
             }
         }
+
+        if (elementOpened)
+        {
+            state.Writer.WriteEndElement();
+        }
     }
 
-    /// <summary>
-    /// Serializes the data point.
-    /// </summary>
-    /// <param name="objectToSerialize">The object to serialize.</param>
-    /// <param name="xmlParentNode">The XML parent node.</param>
-    /// <param name="xmlDocument">The XML document.</param>
-    internal void SerializeDataPoint(object objectToSerialize, XmlNode xmlParentNode, XmlDocument xmlDocument)
+    private void SerializeCollectionCore(object objectToSerialize, string elementName, bool isRoot, ref XmlWriteState state)
     {
-        Type pointType = objectToSerialize.GetType();
-        bool isExactDataPoint = pointType == typeof(DataPoint);
-        TypeSerializationInfo typeInfo = isExactDataPoint ? s_dataPointTypeInfo : SerializerMetadataCache.GetTypeInfo(pointType);
-
-        // Create object element inside the parents node
-        XmlNode xmlNode = xmlDocument.CreateElement(typeInfo.TypeName);
-        xmlParentNode.AppendChild(xmlNode);
-
-        DataPoint dataPoint = objectToSerialize as DataPoint;
-        if (dataPoint.XValue != 0d && IsSerializableContent("XValue", typeInfo.TypeName))
+        if (objectToSerialize is not ICollection collection)
         {
-            PropertySerializationInfo xProp = isExactDataPoint ? s_dpXValueProp : (typeInfo.TryGetProperty("XValue", out PropertySerializationInfo p) ? p : null);
-            XmlAttribute attrib = xmlDocument.CreateAttribute("XValue");
-            attrib.Value = GetXmlValue(dataPoint.XValue, xProp);
-            xmlNode.Attributes.Append(attrib);
+            return;
         }
 
-        if (dataPoint.YValues.Length > 0 && IsSerializableContent("YValues", typeInfo.TypeName))
+        if (!isRoot && collection.Count == 0)
         {
-            PropertySerializationInfo yProp = isExactDataPoint ? s_dpYValuesProp : (typeInfo.TryGetProperty("YValues", out PropertySerializationInfo p) ? p : null);
-            XmlAttribute attrib = xmlDocument.CreateAttribute("YValues");
-            attrib.Value = GetXmlValue(dataPoint.YValues, yProp);
-            xmlNode.Attributes.Append(attrib);
+            return;
+        }
+
+        int savedPendingCount = 0;
+        if (isRoot)
+        {
+            state.Writer.WriteStartElement(elementName);
+        }
+        else
+        {
+            savedPendingCount = state.PendingCount;
+            state.PushPending(elementName, TemplateNone);
+        }
+
+        if (collection is DataPointCollection dataPoints)
+        {
+            string dpTypeName = s_dataPointTypeInfo.TypeName;
+            bool serX = IsSerializableContent("XValue", dpTypeName);
+            bool serY = IsSerializableContent("YValues", dpTypeName);
+            bool serIsEmpty = IsSerializableContent("IsEmpty", dpTypeName);
+            bool serCustom = IsSerializableContent("CustomProperties", dpTypeName);
+
+            int count = dataPoints.Count;
+            for (int i = 0; i < count; i++)
+            {
+                DataPoint dp = dataPoints[i];
+                if (dp.GetType() == typeof(DataPoint))
+                {
+                    SerializeExactDataPoint(dp, serX, serY, serIsEmpty, serCustom, ref state);
+                }
+                else
+                {
+                    SerializeDataPoint(dp, ref state);
+                }
+            }
+        }
+        else if (collection is IList list)
+        {
+            bool isTemplateList = this.IsTemplateMode;
+            int count = list.Count;
+            for (int i = 0; i < count; i++)
+            {
+                object obj = list[i];
+                if (obj is DataPoint dp)
+                {
+                    SerializeDataPoint(dp, ref state);
+                    continue;
+                }
+
+                int itemTemplateIndex = isTemplateList ? (count == 1 ? TemplateAll : i) : TemplateNone;
+                SerializeObjectCore(obj, objectToSerialize, GetObjectName(obj), parentPropInfo: null, isRoot: false, itemTemplateIndex, ref state);
+            }
+        }
+        else
+        {
+            foreach (object obj in collection)
+            {
+                if (obj is DataPoint dp)
+                {
+                    SerializeDataPoint(dp, ref state);
+                    continue;
+                }
+
+                SerializeObjectCore(obj, objectToSerialize, GetObjectName(obj), parentPropInfo: null, isRoot: false, TemplateNone, ref state);
+            }
+        }
+
+        if (isRoot || state.PendingCount <= savedPendingCount)
+        {
+            state.Writer.WriteEndElement();
+        }
+        else
+        {
+            state.PendingCount = savedPendingCount;
+        }
+    }
+
+    private void SerializeExactDataPoint(
+        DataPoint dataPoint,
+        bool serX,
+        bool serY,
+        bool serIsEmpty,
+        bool serCustom,
+        ref XmlWriteState state)
+    {
+        bool elementOpened = false;
+        string dpTypeName = s_dataPointTypeInfo.TypeName;
+
+        if (serX && dataPoint.XValue != 0d)
+        {
+            state.FlushPending();
+            state.Writer.WriteStartElement(dpTypeName);
+            elementOpened = true;
+            WriteDoubleAttribute("XValue", dataPoint.XValue, ref state);
+        }
+
+        double[] yValues = dataPoint.YValues;
+        if (serY && yValues is not null && yValues.Length > 0)
+        {
+            if (!elementOpened)
+            {
+                state.FlushPending();
+                state.Writer.WriteStartElement(dpTypeName);
+                elementOpened = true;
+            }
+
+            WriteDoubleArrayAttribute("YValues", yValues, ref state);
+        }
+
+        if (serIsEmpty && dataPoint.IsEmpty)
+        {
+            if (!elementOpened)
+            {
+                state.FlushPending();
+                state.Writer.WriteStartElement(dpTypeName);
+                elementOpened = true;
+            }
+
+            state.Writer.WriteAttributeString("IsEmpty", "True");
+        }
+
+        if (dataPoint.commonCustomProperties.Count > 0)
+        {
+            string[] propNames = SerializerMetadataCache.CommonCustomPropertyNames;
+            PropertySerializationInfo[] propInfos = SerializerMetadataCache.DataPointCommonCustomProperties;
+            foreach (KeyValuePair<CommonCustomProperties, object> entry in dataPoint.commonCustomProperties)
+            {
+                int keyIndex = (int)entry.Key;
+                string propertyName = (uint)keyIndex < (uint)propNames.Length ? propNames[keyIndex] : null;
+                propertyName ??= entry.Key.ToString();
+
+                if (IsSerializableContent(propertyName, dpTypeName))
+                {
+                    if (!elementOpened)
+                    {
+                        state.FlushPending();
+                        state.Writer.WriteStartElement(dpTypeName);
+                        elementOpened = true;
+                    }
+
+                    PropertySerializationInfo propInfo = (uint)keyIndex < (uint)propInfos.Length ? propInfos[keyIndex] : null;
+                    if (propInfo is null)
+                    {
+                        s_dataPointTypeInfo.TryGetProperty(propertyName, out propInfo);
+                    }
+
+                    WriteXmlAttribute(propertyName, entry.Value, propInfo, ref state);
+                }
+            }
+        }
+
+        if (serCustom && dataPoint.customProperties.Count > 0)
+        {
+            string customProperties = dataPoint.CustomProperties;
+            if (!string.IsNullOrEmpty(customProperties))
+            {
+                if (!elementOpened)
+                {
+                    state.FlushPending();
+                    state.Writer.WriteStartElement(dpTypeName);
+                    elementOpened = true;
+                }
+
+                state.Writer.WriteAttributeString("CustomProperties", customProperties);
+            }
+        }
+
+        if (elementOpened)
+        {
+            state.Writer.WriteEndElement();
+        }
+    }
+
+    private void SerializeDataPoint(DataPoint dataPoint, ref XmlWriteState state)
+    {
+        Type pointType = dataPoint.GetType();
+        if (pointType == typeof(DataPoint))
+        {
+            string dpTypeName = s_dataPointTypeInfo.TypeName;
+            SerializeExactDataPoint(
+                dataPoint,
+                IsSerializableContent("XValue", dpTypeName),
+                IsSerializableContent("YValues", dpTypeName),
+                IsSerializableContent("IsEmpty", dpTypeName),
+                IsSerializableContent("CustomProperties", dpTypeName),
+                ref state);
+            return;
+        }
+
+        TypeSerializationInfo typeInfo = SerializerMetadataCache.GetTypeInfo(pointType);
+        bool elementOpened = false;
+
+        if (dataPoint.XValue != 0d && IsSerializableContent("XValue", typeInfo.TypeName))
+        {
+            state.FlushPending();
+            state.Writer.WriteStartElement(typeInfo.TypeName);
+            elementOpened = true;
+            typeInfo.TryGetProperty("XValue", out PropertySerializationInfo xProp);
+            if (xProp is not null && xProp.FastValueKind == FastXmlValueKind.Double)
+            {
+                WriteDoubleAttribute("XValue", dataPoint.XValue, ref state);
+            }
+            else
+            {
+                WriteXmlAttribute("XValue", dataPoint.XValue, xProp, ref state);
+            }
+        }
+
+        double[] yValues = dataPoint.YValues;
+        if (yValues is not null && yValues.Length > 0 && IsSerializableContent("YValues", typeInfo.TypeName))
+        {
+            if (!elementOpened)
+            {
+                state.FlushPending();
+                state.Writer.WriteStartElement(typeInfo.TypeName);
+                elementOpened = true;
+            }
+
+            typeInfo.TryGetProperty("YValues", out PropertySerializationInfo yProp);
+            if (yProp is not null && yProp.FastValueKind == FastXmlValueKind.DoubleArray)
+            {
+                WriteDoubleArrayAttribute("YValues", yValues, ref state);
+            }
+            else
+            {
+                WriteXmlAttribute("YValues", yValues, yProp, ref state);
+            }
         }
 
         if (dataPoint.IsEmpty && IsSerializableContent("IsEmpty", typeInfo.TypeName))
         {
-            PropertySerializationInfo emptyProp = isExactDataPoint ? s_dpIsEmptyProp : (typeInfo.TryGetProperty("IsEmpty", out PropertySerializationInfo p) ? p : null);
-            XmlAttribute attrib = xmlDocument.CreateAttribute("IsEmpty");
-            attrib.Value = GetXmlValue(dataPoint.isEmptyPoint, emptyProp);
-            xmlNode.Attributes.Append(attrib);
+            if (!elementOpened)
+            {
+                state.FlushPending();
+                state.Writer.WriteStartElement(typeInfo.TypeName);
+                elementOpened = true;
+            }
+
+            typeInfo.TryGetProperty("IsEmpty", out PropertySerializationInfo emptyProp);
+            if (emptyProp is not null && emptyProp.FastValueKind == FastXmlValueKind.Boolean)
+            {
+                state.Writer.WriteAttributeString("IsEmpty", "True");
+            }
+            else
+            {
+                WriteXmlAttribute("IsEmpty", dataPoint.isEmptyPoint, emptyProp, ref state);
+            }
         }
 
-        foreach (KeyValuePair<CommonCustomProperties, object> entry in dataPoint.commonCustomProperties)
+        if (dataPoint.commonCustomProperties.Count > 0)
         {
-            string properyName = entry.Key.ToString();
-            if (IsSerializableContent(properyName, typeInfo.TypeName))
+            string[] propNames = SerializerMetadataCache.CommonCustomPropertyNames;
+            foreach (KeyValuePair<CommonCustomProperties, object> entry in dataPoint.commonCustomProperties)
             {
-                typeInfo.TryGetProperty(properyName, out PropertySerializationInfo propInfo);
-                XmlAttribute attrib = xmlDocument.CreateAttribute(properyName);
-                attrib.Value = GetXmlValue(entry.Value, propInfo);
-                xmlNode.Attributes.Append(attrib);
+                int keyIndex = (int)entry.Key;
+                string propertyName = (uint)keyIndex < (uint)propNames.Length ? propNames[keyIndex] : null;
+                propertyName ??= entry.Key.ToString();
+
+                if (IsSerializableContent(propertyName, typeInfo.TypeName))
+                {
+                    if (!elementOpened)
+                    {
+                        state.FlushPending();
+                        state.Writer.WriteStartElement(typeInfo.TypeName);
+                        elementOpened = true;
+                    }
+
+                    typeInfo.TryGetProperty(propertyName, out PropertySerializationInfo propInfo);
+                    WriteXmlAttribute(propertyName, entry.Value, propInfo, ref state);
+                }
             }
         }
 
@@ -1403,105 +1785,198 @@ internal class XmlFormatSerializer : SerializerBase
             string customProperties = dataPoint.CustomProperties;
             if (!string.IsNullOrEmpty(customProperties))
             {
-                PropertySerializationInfo customProp = isExactDataPoint ? s_dpCustomPropertiesProp : (typeInfo.TryGetProperty("CustomProperties", out PropertySerializationInfo p) ? p : null);
-                XmlAttribute attrib = xmlDocument.CreateAttribute("CustomProperties");
-                attrib.Value = GetXmlValue(customProperties, customProp);
-                xmlNode.Attributes.Append(attrib);
-            }
-        }
-    }
-
-    /// <summary>
-    /// Serialize specified object into the XML text writer.
-    /// Method is called recursively to serialize child objects.
-    /// </summary>
-    /// <param name="objectToSerialize">Object to be serialized.</param>
-    /// <param name="elementName">Object element name.</param>
-    /// <param name="xmlParentNode">The XmlNode of the parent object to serialize the data in.</param>
-    /// <param name="xmlDocument">The XmlDocument the parent node belongs to.</param>
-    protected virtual void SerializeCollection(object objectToSerialize, string elementName, XmlNode xmlParentNode, XmlDocument xmlDocument)
-    {
-        if (objectToSerialize is ICollection collection)
-        {
-            // Create object element inside the parents node
-            XmlNode xmlNode = xmlDocument.CreateElement(elementName);
-            xmlParentNode.AppendChild(xmlNode);
-            // Enumerate through all objects in collection and serialize them
-            foreach (object obj in collection)
-            {
-                if (obj is DataPoint)
+                if (!elementOpened)
                 {
-                    SerializeDataPoint(obj, xmlNode, xmlDocument);
-                    continue;
+                    state.FlushPending();
+                    state.Writer.WriteStartElement(typeInfo.TypeName);
+                    elementOpened = true;
                 }
 
-                SerializeObject(obj, objectToSerialize, GetObjectName(obj), xmlNode, xmlDocument);
+                typeInfo.TryGetProperty("CustomProperties", out PropertySerializationInfo customProp);
+                WriteXmlAttribute("CustomProperties", customProperties, customProp, ref state);
             }
+        }
+
+        if (elementOpened)
+        {
+            state.Writer.WriteEndElement();
         }
     }
 
-    /// <summary>
-    /// Serialize specified object into the XML text writer.
-    /// Method is called recursively to serialize child objects.
-    /// </summary>
-    /// <param name="objectToSerialize">Object to be serialized.</param>
-    /// <param name="parent">Parent of the serialized object.</param>
-    /// <param name="elementName">Object element name.</param>
-    /// <param name="xmlParentNode">The XmlNode of the parent object to serialize the data in.</param>
-    /// <param name="xmlDocument">The XmlDocument the parent node belongs to.</param>
-    protected virtual void SerializeProperty(object objectToSerialize, object parent, string elementName, XmlNode xmlParentNode, XmlDocument xmlDocument)
+    private static void WriteXmlAttribute(string name, object value, PropertySerializationInfo propInfo, ref XmlWriteState state)
     {
-        // Check input parameters
-        if (objectToSerialize is null || parent is null)
+        if (value is null)
         {
+            state.Writer.WriteAttributeString(name, string.Empty);
             return;
         }
 
-        SerializerMetadataCache.GetTypeInfo(parent.GetType()).TryGetProperty(elementName, out PropertySerializationInfo propInfo);
-        SerializePropertyCore(objectToSerialize, parent, propInfo, elementName, xmlParentNode, xmlDocument);
-    }
-
-    private static void SerializePropertyCore(object objectToSerialize, object parent, PropertySerializationInfo propInfo, XmlNode xmlParentNode, XmlDocument xmlDocument)
-    {
-        SerializePropertyCore(objectToSerialize, parent, propInfo, propInfo.Name, xmlParentNode, xmlDocument);
-    }
-
-    private static void SerializePropertyCore(object objectToSerialize, object parent, PropertySerializationInfo propInfo, string elementName, XmlNode xmlParentNode, XmlDocument xmlDocument)
-    {
-        // Check input parameters
-        if (objectToSerialize is null || parent is null)
+        FastXmlValueKind kind = propInfo is not null ? propInfo.FastValueKind : FastXmlValueKind.None;
+        switch (kind)
         {
+            case FastXmlValueKind.String:
+                state.Writer.WriteAttributeString(name, (string)value);
+                return;
+
+            case FastXmlValueKind.Boolean:
+                state.Writer.WriteAttributeString(name, (bool)value ? "True" : "False");
+                return;
+
+            case FastXmlValueKind.Int32:
+                WriteInt32Attribute(name, (int)value, ref state);
+                return;
+
+            case FastXmlValueKind.Double:
+                WriteDoubleAttribute(name, (double)value, ref state);
+                return;
+
+            case FastXmlValueKind.Single:
+                WriteSingleAttribute(name, (float)value, ref state);
+                return;
+
+            case FastXmlValueKind.DoubleArray:
+                WriteDoubleArrayAttribute(name, (double[])value, ref state);
+                return;
+
+            case FastXmlValueKind.Color:
+                WriteColorAttribute(name, (Color)value, ref state);
+                return;
+
+            case FastXmlValueKind.ColorArray:
+                state.Writer.WriteAttributeString(name, ColorArrayConverter.ColorArrayToString((Color[])value));
+                return;
+
+            case FastXmlValueKind.Font:
+                state.Writer.WriteAttributeString(name, FontToString((Font)value));
+                return;
+
+            case FastXmlValueKind.Image:
+                state.Writer.WriteAttributeString(name, ImageToString((Image)value));
+                return;
+        }
+
+        // Handle runtime Color without allocating a string even when propInfo is missing or generic
+        if (value is Color runtimeColor)
+        {
+            WriteColorAttribute(name, runtimeColor, ref state);
             return;
         }
 
-        // Check if property has non-default value
-        if (propInfo is not null)
+        state.Writer.WriteAttributeString(name, GetXmlValue(value, propInfo));
+    }
+
+    private static void WriteInt32Attribute(string name, int value, ref XmlWriteState state)
+    {
+        if (value.TryFormat(state.FormatBuffer, out int written, default, CultureInfo.InvariantCulture))
         {
-            if (propInfo.HasDefaultValue)
+            state.Writer.WriteStartAttribute(name);
+            state.Writer.WriteChars(state.FormatBuffer, 0, written);
+            state.Writer.WriteEndAttribute();
+        }
+        else
+        {
+            state.Writer.WriteAttributeString(name, value.ToString(CultureInfo.InvariantCulture));
+        }
+    }
+
+    private static void WriteDoubleAttribute(string name, double value, ref XmlWriteState state)
+    {
+        if (value.TryFormat(state.FormatBuffer, out int written, default, CultureInfo.InvariantCulture))
+        {
+            state.Writer.WriteStartAttribute(name);
+            state.Writer.WriteChars(state.FormatBuffer, 0, written);
+            state.Writer.WriteEndAttribute();
+        }
+        else
+        {
+            state.Writer.WriteAttributeString(name, value.ToString(CultureInfo.InvariantCulture));
+        }
+    }
+
+    private static void WriteSingleAttribute(string name, float value, ref XmlWriteState state)
+    {
+        if (value.TryFormat(state.FormatBuffer, out int written, default, CultureInfo.InvariantCulture))
+        {
+            state.Writer.WriteStartAttribute(name);
+            state.Writer.WriteChars(state.FormatBuffer, 0, written);
+            state.Writer.WriteEndAttribute();
+        }
+        else
+        {
+            state.Writer.WriteAttributeString(name, value.ToString(CultureInfo.InvariantCulture));
+        }
+    }
+
+    private static void WriteColorAttribute(string name, Color color, ref XmlWriteState state)
+    {
+        if (color.IsEmpty)
+        {
+            state.Writer.WriteAttributeString(name, string.Empty);
+        }
+        else if (color.IsNamedColor)
+        {
+            state.Writer.WriteAttributeString(name, color.Name);
+        }
+        else
+        {
+            int written = ColorArrayConverter.FormatArgbColor(color, state.FormatBuffer);
+            state.Writer.WriteStartAttribute(name);
+            state.Writer.WriteChars(state.FormatBuffer, 0, written);
+            state.Writer.WriteEndAttribute();
+        }
+    }
+
+    private static void WriteDoubleArrayAttribute(string name, double[] values, ref XmlWriteState state)
+    {
+        XmlWriter writer = state.Writer;
+        writer.WriteStartAttribute(name);
+        if (values is not null && values.Length > 0)
+        {
+            char[] buffer = state.FormatBuffer;
+            int pos = 0;
+            for (int i = 0; i < values.Length; i++)
             {
-                if (objectToSerialize.Equals(propInfo.DefaultValue))
+                if (i > 0)
                 {
-                    // Do not serialize properties with default values
-                    return;
+                    if (pos >= buffer.Length)
+                    {
+                        writer.WriteChars(buffer, 0, pos);
+                        pos = 0;
+                    }
+
+                    buffer[pos++] = ',';
+                }
+
+                if (values[i].TryFormat(buffer.AsSpan(pos), out int written, default, CultureInfo.InvariantCulture))
+                {
+                    pos += written;
+                }
+                else
+                {
+                    if (pos > 0)
+                    {
+                        writer.WriteChars(buffer, 0, pos);
+                        pos = 0;
+                    }
+
+                    if (values[i].TryFormat(buffer, out written, default, CultureInfo.InvariantCulture))
+                    {
+                        pos = written;
+                    }
+                    else
+                    {
+                        writer.WriteString(values[i].ToString(CultureInfo.InvariantCulture));
+                    }
                 }
             }
-            else if (!propInfo.ShouldSerialize(parent))
-            {
-                // Do not serialize properties with default values
-                return;
-            }
 
-            // Check XmlFormatSerializerStyle attribute
-            if (propInfo.IsHidden)
+            if (pos > 0)
             {
-                return;
+                writer.WriteChars(buffer, 0, pos);
             }
         }
 
-        // Serialize property as a parents node attribute
-        XmlAttribute attrib = xmlDocument.CreateAttribute(elementName);
-        attrib.Value = GetXmlValue(objectToSerialize, propInfo);
-        xmlParentNode.Attributes.Append(attrib);
+        writer.WriteEndAttribute();
     }
 
     /// <summary>
@@ -1557,51 +2032,6 @@ internal class XmlFormatSerializer : SerializerBase
 
         // Try using default string conversion
         return obj.ToString();
-    }
-
-    /// <summary>
-    /// Removes all empty nodes from the XML document.
-    /// Method is called recursively to remove empty child nodes first.
-    /// </summary>
-    /// <param name="xmlNode">The node where to start the removing.</param>
-    private static void RemoveEmptyChildNodes(XmlNode xmlNode)
-    {
-        // xmlNode.SelectNodes("//*") will select all nodes, then we choose only those that eligible for removing and remove them, then repeating until no more eligible nodes...
-        // This way is SUPERIOR faster than original recursive clearing.
-        List<XmlNode> emtyNodes;
-        while ((emtyNodes = xmlNode.SelectNodes("//*")?.Cast<XmlNode>().Where(node => !node.HasChildNodes && node.ParentNode is not null &&
-            ((node.ParentNode is not XmlDocument && (node.Attributes is null || node.Attributes.Count == 0)) ||
-                (node.Attributes?.Count == 1 && node.Attributes["_Template_"] is not null))).ToList())?.Count > 0)
-        {
-            foreach (var node in emtyNodes)
-                node.ParentNode.RemoveChild(node);
-        }
-
-        // Loop through all child nodes
-        //for (int nodeIndex = 0; nodeIndex < xmlNode.ChildNodes.Count; nodeIndex++)
-        //{
-        //    XmlNode currentNode = xmlNode.ChildNodes[nodeIndex];
-        //    // Remove empty child nodes of the child
-        //    RemoveEmptyChildNodes(currentNode);
-        //    // Check if there are any non-empty nodes left            
-        //    if (currentNode.ParentNode is not null && currentNode.ParentNode is not XmlDocument)
-        //    {
-        //        if (!currentNode.HasChildNodes && (currentNode.Attributes is null || currentNode.Attributes.Count == 0))
-        //        {
-        //            // Remove node
-        //            xmlNode.RemoveChild(currentNode);
-        //            --nodeIndex;
-        //        }
-        //    }
-
-        //    // Remove node with one "_Template_" attribute
-        //    if (!currentNode.HasChildNodes && currentNode.Attributes?.Count == 1 && currentNode.Attributes["_Template_"] is not null)
-        //    {
-        //        // Remove node
-        //        xmlNode.RemoveChild(currentNode);
-        //        --nodeIndex;
-        //    }
-        //}
     }
 
     #endregion Serialization private methods
@@ -2032,6 +2462,7 @@ internal class BinaryFormatSerializer : SerializerBase
     }
 
     private static readonly TypeSerializationInfo s_dataPointTypeInfo = SerializerMetadataCache.GetTypeInfo(typeof(DataPoint));
+    private static readonly short s_dataPointTypeHash = GetStringHashCode(s_dataPointTypeInfo.TypeName);
     private static readonly PropertySerializationInfo s_dpXValueProp = s_dataPointTypeInfo.TryGetProperty("XValue", out PropertySerializationInfo p) ? p : null;
     private static readonly PropertySerializationInfo s_dpYValuesProp = s_dataPointTypeInfo.TryGetProperty("YValues", out PropertySerializationInfo p) ? p : null;
     private static readonly PropertySerializationInfo s_dpIsEmptyProp = s_dataPointTypeInfo.TryGetProperty("IsEmpty", out PropertySerializationInfo p) ? p : null;
@@ -2162,6 +2593,150 @@ internal class BinaryFormatSerializer : SerializerBase
     }
 
     /// <summary>
+    /// Serializes an exact <see cref="DataPoint" /> instance without boxing primitive properties or calling <c>Seek</c>.
+    /// </summary>
+    private void SerializeExactDataPoint(
+        DataPoint dataPoint,
+        bool serX,
+        bool serY,
+        bool serIsEmpty,
+        bool serCustom,
+        BinaryWriter writer)
+    {
+        bool started = false;
+
+        if (serX && dataPoint.XValue != 0d)
+        {
+            writer.Write(s_dataPointTypeHash);
+            started = true;
+            writer.Write(s_dpXValueProp.NameHash);
+            writer.Write(dataPoint.XValue);
+        }
+
+        double[] yValues = dataPoint.YValues;
+        if (serY && yValues is not null && yValues.Length > 0)
+        {
+            if (!started)
+            {
+                writer.Write(s_dataPointTypeHash);
+                started = true;
+            }
+
+            writer.Write(s_dpYValuesProp.NameHash);
+            writer.Write(yValues.Length);
+            for (int i = 0; i < yValues.Length; i++)
+            {
+                writer.Write(yValues[i]);
+            }
+        }
+
+        if (serIsEmpty && dataPoint.IsEmpty)
+        {
+            if (!started)
+            {
+                writer.Write(s_dataPointTypeHash);
+                started = true;
+            }
+
+            writer.Write(s_dpIsEmptyProp.NameHash);
+            writer.Write(true);
+        }
+
+        if (dataPoint.commonCustomProperties.Count > 0)
+        {
+            string dpTypeName = s_dataPointTypeInfo.TypeName;
+            string[] propNames = SerializerMetadataCache.CommonCustomPropertyNames;
+            PropertySerializationInfo[] propInfos = SerializerMetadataCache.DataPointCommonCustomProperties;
+            foreach (KeyValuePair<CommonCustomProperties, object> entry in dataPoint.commonCustomProperties)
+            {
+                int keyIndex = (int)entry.Key;
+                string propertyName = (uint)keyIndex < (uint)propNames.Length ? propNames[keyIndex] : null;
+                propertyName ??= entry.Key.ToString();
+
+                if (IsSerializableContent(propertyName, dpTypeName))
+                {
+                    PropertySerializationInfo propInfo = (uint)keyIndex < (uint)propInfos.Length ? propInfos[keyIndex] : null;
+                    if (propInfo is null)
+                    {
+                        s_dataPointTypeInfo.TryGetProperty(propertyName, out propInfo);
+                    }
+
+                    if (!ShouldWritePropertyValue(entry.Value, dataPoint, propInfo))
+                    {
+                        continue;
+                    }
+
+                    if (!started)
+                    {
+                        writer.Write(s_dataPointTypeHash);
+                        started = true;
+                    }
+
+                    if (propInfo is not null)
+                    {
+                        WritePropertyValue(entry.Value, propInfo.NameHash, writer);
+                    }
+                    else
+                    {
+                        WritePropertyValue(entry.Value, propertyName, writer);
+                    }
+                }
+            }
+        }
+
+        if (serCustom && dataPoint.customProperties.Count > 0)
+        {
+            string customProperties = dataPoint.CustomProperties;
+            if (!string.IsNullOrEmpty(customProperties))
+            {
+                if (!started)
+                {
+                    writer.Write(s_dataPointTypeHash);
+                    started = true;
+                }
+
+                writer.Write(s_dpCustomPropertiesProp.NameHash);
+                writer.Write(customProperties);
+            }
+        }
+
+        if (started)
+        {
+            writer.Write((short)0);
+        }
+    }
+
+    private static bool ShouldWritePropertyValue(object value, object parent, PropertySerializationInfo propInfo)
+    {
+        if (value is null || parent is null)
+        {
+            return false;
+        }
+
+        if (propInfo is not null)
+        {
+            if (propInfo.HasDefaultValue)
+            {
+                if (value.Equals(propInfo.DefaultValue))
+                {
+                    return false;
+                }
+            }
+            else if (!propInfo.ShouldSerialize(parent))
+            {
+                return false;
+            }
+
+            if (propInfo.IsHidden)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
     /// Serializes the data point.
     /// </summary>
     /// <param name="objectToSerialize">The object to serialize.</param>
@@ -2170,40 +2745,59 @@ internal class BinaryFormatSerializer : SerializerBase
     private void SerializeDataPoint(object objectToSerialize, string elementName, BinaryWriter writer)
     {
         Type pointType = objectToSerialize.GetType();
-        bool isExactDataPoint = pointType == typeof(DataPoint);
-        TypeSerializationInfo typeInfo = isExactDataPoint ? s_dataPointTypeInfo : SerializerMetadataCache.GetTypeInfo(pointType);
+        if (pointType == typeof(DataPoint))
+        {
+            string dpTypeName = s_dataPointTypeInfo.TypeName;
+            SerializeExactDataPoint(
+                (DataPoint)objectToSerialize,
+                IsSerializableContent("XValue", dpTypeName),
+                IsSerializableContent("YValues", dpTypeName),
+                IsSerializableContent("IsEmpty", dpTypeName),
+                IsSerializableContent("CustomProperties", dpTypeName),
+                writer);
+            return;
+        }
+
+        TypeSerializationInfo typeInfo = SerializerMetadataCache.GetTypeInfo(pointType);
 
         // Write object ID (hash of the name) into the writer
         writer.Write(GetStringHashCode(elementName));
         // Remember position where object data is started
         long elementStartPosition = writer.Seek(0, SeekOrigin.Current);
 
-        DataPoint dataPoint = objectToSerialize as DataPoint;
+        DataPoint dataPoint = (DataPoint)objectToSerialize;
         if (dataPoint.XValue != 0d && IsSerializableContent("XValue", typeInfo.TypeName))
         {
-            PropertySerializationInfo xProp = isExactDataPoint ? s_dpXValueProp : (typeInfo.TryGetProperty("XValue", out PropertySerializationInfo p) ? p : null);
+            typeInfo.TryGetProperty("XValue", out PropertySerializationInfo xProp);
             SerializePropertyCore(dataPoint.XValue, dataPoint, xProp, "XValue", writer);
         }
 
-        if (dataPoint.YValues.Length > 0 && IsSerializableContent("YValues", typeInfo.TypeName))
+        double[] yValues = dataPoint.YValues;
+        if (yValues is not null && yValues.Length > 0 && IsSerializableContent("YValues", typeInfo.TypeName))
         {
-            PropertySerializationInfo yProp = isExactDataPoint ? s_dpYValuesProp : (typeInfo.TryGetProperty("YValues", out PropertySerializationInfo p) ? p : null);
-            SerializePropertyCore(dataPoint.YValues, dataPoint, yProp, "YValues", writer);
+            typeInfo.TryGetProperty("YValues", out PropertySerializationInfo yProp);
+            SerializePropertyCore(yValues, dataPoint, yProp, "YValues", writer);
         }
 
         if (dataPoint.IsEmpty && IsSerializableContent("IsEmpty", typeInfo.TypeName))
         {
-            PropertySerializationInfo emptyProp = isExactDataPoint ? s_dpIsEmptyProp : (typeInfo.TryGetProperty("IsEmpty", out PropertySerializationInfo p) ? p : null);
+            typeInfo.TryGetProperty("IsEmpty", out PropertySerializationInfo emptyProp);
             SerializePropertyCore(dataPoint.IsEmpty, dataPoint, emptyProp, "IsEmpty", writer);
         }
 
-        foreach (KeyValuePair<CommonCustomProperties, object> entry in dataPoint.commonCustomProperties)
+        if (dataPoint.commonCustomProperties.Count > 0)
         {
-            string properyName = entry.Key.ToString();
-            if (IsSerializableContent(properyName, typeInfo.TypeName))
+            string[] propNames = SerializerMetadataCache.CommonCustomPropertyNames;
+            foreach (KeyValuePair<CommonCustomProperties, object> entry in dataPoint.commonCustomProperties)
             {
-                typeInfo.TryGetProperty(properyName, out PropertySerializationInfo propInfo);
-                SerializePropertyCore(entry.Value, dataPoint, propInfo, properyName, writer);
+                int keyIndex = (int)entry.Key;
+                string propertyName = (uint)keyIndex < (uint)propNames.Length ? propNames[keyIndex] : null;
+                propertyName ??= entry.Key.ToString();
+                if (IsSerializableContent(propertyName, typeInfo.TypeName))
+                {
+                    typeInfo.TryGetProperty(propertyName, out PropertySerializationInfo propInfo);
+                    SerializePropertyCore(entry.Value, dataPoint, propInfo, propertyName, writer);
+                }
             }
         }
 
@@ -2212,7 +2806,7 @@ internal class BinaryFormatSerializer : SerializerBase
             string customProperties = dataPoint.CustomProperties;
             if (!string.IsNullOrEmpty(customProperties))
             {
-                PropertySerializationInfo customProp = isExactDataPoint ? s_dpCustomPropertiesProp : (typeInfo.TryGetProperty("CustomProperties", out PropertySerializationInfo p) ? p : null);
+                typeInfo.TryGetProperty("CustomProperties", out PropertySerializationInfo customProp);
                 SerializePropertyCore(customProperties, dataPoint, customProp, "CustomProperties", writer);
             }
         }
@@ -2243,22 +2837,67 @@ internal class BinaryFormatSerializer : SerializerBase
     {
         if (objectToSerialize is ICollection collection)
         {
+            if (collection.Count == 0)
+            {
+                return;
+            }
+
             // Write object ID (hash of the name) into the writer
             writer.Write(GetStringHashCode(elementName));
 
             // Remember position where object data is started
             long elementStartPosition = writer.Seek(0, SeekOrigin.Current);
 
-            // Enumerate through all objects in collection and serialize them
-            foreach (object obj in collection)
+            if (collection is DataPointCollection dataPoints)
             {
-                if (obj is DataPoint)
-                {
-                    SerializeDataPoint(obj, GetObjectName(obj), writer);
-                    continue;
-                }
+                string dpTypeName = s_dataPointTypeInfo.TypeName;
+                bool serX = IsSerializableContent("XValue", dpTypeName);
+                bool serY = IsSerializableContent("YValues", dpTypeName);
+                bool serIsEmpty = IsSerializableContent("IsEmpty", dpTypeName);
+                bool serCustom = IsSerializableContent("CustomProperties", dpTypeName);
 
-                SerializeObject(obj, objectToSerialize, GetObjectName(obj), writer);
+                int count = dataPoints.Count;
+                for (int i = 0; i < count; i++)
+                {
+                    DataPoint dp = dataPoints[i];
+                    if (dp.GetType() == typeof(DataPoint))
+                    {
+                        SerializeExactDataPoint(dp, serX, serY, serIsEmpty, serCustom, writer);
+                    }
+                    else
+                    {
+                        SerializeDataPoint(dp, GetObjectName(dp), writer);
+                    }
+                }
+            }
+            else if (collection is IList list)
+            {
+                int count = list.Count;
+                for (int i = 0; i < count; i++)
+                {
+                    object obj = list[i];
+                    if (obj is DataPoint)
+                    {
+                        SerializeDataPoint(obj, GetObjectName(obj), writer);
+                        continue;
+                    }
+
+                    SerializeObject(obj, objectToSerialize, GetObjectName(obj), writer);
+                }
+            }
+            else
+            {
+                // Enumerate through all objects in collection and serialize them
+                foreach (object obj in collection)
+                {
+                    if (obj is DataPoint)
+                    {
+                        SerializeDataPoint(obj, GetObjectName(obj), writer);
+                        continue;
+                    }
+
+                    SerializeObject(obj, objectToSerialize, GetObjectName(obj), writer);
+                }
             }
 
             // If position of the writer did not change - nothing was written

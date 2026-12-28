@@ -244,6 +244,22 @@ namespace System.Windows.Forms.DataVisualization.Charting
         {
             return ParseDouble(stringToParse, false);
         }
+
+        /// <summary>
+        /// Converts a character span to <see cref="double" />.
+        /// </summary>
+        /// <param name="stringToParse">Character span to convert.</param>
+        /// <returns>Parsed <see cref="double" /> value, or <c>0</c> if parsing fails.</returns>
+        internal static double ParseDouble(ReadOnlySpan<char> stringToParse)
+        {
+            if (double.TryParse(stringToParse, NumberStyles.Any, CultureInfo.InvariantCulture, out double result))
+            {
+                return result;
+            }
+
+            _ = double.TryParse(stringToParse, NumberStyles.Any, CultureInfo.CurrentCulture, out result);
+            return result;
+        }
         /// <summary>
         /// Converts string to double.
         /// </summary>

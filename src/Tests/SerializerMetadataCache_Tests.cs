@@ -9,6 +9,7 @@ using Xunit;
 
 namespace Tests;
 
+[Collection("ChartTests")]
 public class SerializerMetadataCache_Tests
 {
     private sealed class SampleParent
@@ -313,5 +314,101 @@ public class SerializerMetadataCache_Tests
         Assert.IsType<DoubleArrayConverter>(c1);
         Assert.Same(c1, c2);
         Assert.Null(SerializerMetadataCache.FindConverterByTypeName("System.Unknown.NonExistentConverter"));
+    }
+
+    [Fact]
+    public void PropertySerializationInfo_ComputesFastValueKind_AndFallsBackForCustomConverters()
+    {
+        TypeSerializationInfo dpInfo = SerializerMetadataCache.GetTypeInfo(typeof(DataPoint));
+        Assert.True(dpInfo.TryGetProperty(nameof(DataPoint.XValue), out PropertySerializationInfo xProp));
+        Assert.Equal(FastXmlValueKind.Double, xProp.FastValueKind);
+
+        Assert.True(dpInfo.TryGetProperty(nameof(DataPoint.YValues), out PropertySerializationInfo yProp));
+        Assert.Equal(FastXmlValueKind.DoubleArray, yProp.FastValueKind);
+
+        Assert.True(dpInfo.TryGetProperty(nameof(DataPoint.IsEmpty), out PropertySerializationInfo emptyProp));
+        Assert.Equal(FastXmlValueKind.Boolean, emptyProp.FastValueKind);
+
+        Assert.True(dpInfo.TryGetProperty(nameof(DataPoint.Label), out PropertySerializationInfo labelProp));
+        Assert.Equal(FastXmlValueKind.String, labelProp.FastValueKind);
+
+        Assert.True(dpInfo.TryGetProperty(nameof(DataPoint.Color), out PropertySerializationInfo colorProp));
+        Assert.Equal(FastXmlValueKind.Color, colorProp.FastValueKind);
+
+        Assert.True(dpInfo.TryGetProperty(nameof(DataPoint.BorderWidth), out PropertySerializationInfo bwProp));
+        Assert.Equal(FastXmlValueKind.Int32, bwProp.FastValueKind);
+
+        Assert.True(dpInfo.TryGetProperty(nameof(DataPoint.Font), out PropertySerializationInfo fontProp));
+        Assert.Equal(FastXmlValueKind.Font, fontProp.FastValueKind);
+
+        TypeSerializationInfo chartInfo = SerializerMetadataCache.GetTypeInfo(typeof(Chart));
+        Assert.True(chartInfo.TryGetProperty(nameof(Chart.PaletteCustomColors), out PropertySerializationInfo paletteColorsProp));
+        Assert.Equal(FastXmlValueKind.ColorArray, paletteColorsProp.FastValueKind);
+
+        TypeSerializationInfo namedImageInfo = SerializerMetadataCache.GetTypeInfo(typeof(NamedImage));
+        Assert.True(namedImageInfo.TryGetProperty(nameof(NamedImage.Image), out PropertySerializationInfo imgProp));
+        Assert.Equal(FastXmlValueKind.Image, imgProp.FastValueKind);
+
+        TypeSerializationInfo posInfo = SerializerMetadataCache.GetTypeInfo(typeof(ElementPosition));
+        Assert.True(posInfo.TryGetProperty(nameof(ElementPosition.X), out PropertySerializationInfo posXProp));
+        Assert.Equal(FastXmlValueKind.Single, posXProp.FastValueKind);
+
+        // Properties with specialized converters must not use FastXmlValueKind primitives
+        TypeSerializationInfo axisInfo = SerializerMetadataCache.GetTypeInfo(typeof(Axis));
+        Assert.True(axisInfo.TryGetProperty(nameof(Axis.Minimum), out PropertySerializationInfo minProp));
+        Assert.Equal(FastXmlValueKind.None, minProp.FastValueKind);
+        Assert.True(axisInfo.TryGetProperty(nameof(Axis.Interval), out PropertySerializationInfo intervalProp));
+        Assert.Equal(FastXmlValueKind.None, intervalProp.FastValueKind);
+    }
+
+    [Fact]
+    public void TypeSerializationInfo_SplitsXmlAttributeAndChildProperties_ExcludingHiddenAndIndexers()
+    {
+        TypeSerializationInfo parentInfo = SerializerMetadataCache.GetTypeInfo(typeof(SampleParent));
+
+        Assert.All(parentInfo.XmlAttributeProperties, p =>
+        {
+            Assert.False(p.IsHidden);
+            Assert.True(p.ShouldSerializeAsAttribute);
+            Assert.False(p.IsItemName);
+        });
+
+        Assert.All(parentInfo.XmlChildProperties, p =>
+        {
+            Assert.False(p.IsHidden);
+            Assert.False(p.IsItemName);
+            Assert.True((p.IsCollection && !p.SerializeICollAsAttribute) || !p.ShouldSerializeAsAttribute);
+        });
+
+        Assert.Contains(parentInfo.XmlAttributeProperties, p => p.Name == nameof(SampleParent.Name));
+        Assert.Contains(parentInfo.XmlAttributeProperties, p => p.Name == nameof(SampleParent.AttributeList));
+        Assert.DoesNotContain(parentInfo.XmlAttributeProperties, p => p.Name == nameof(SampleParent.HiddenSecret));
+        Assert.DoesNotContain(parentInfo.XmlChildProperties, p => p.Name == nameof(SampleParent.HiddenSecret));
+        Assert.Contains(parentInfo.XmlChildProperties, p => p.Name == nameof(SampleParent.Nested));
+        Assert.Contains(parentInfo.XmlChildProperties, p => p.Name == nameof(SampleParent.ChildList));
+    }
+
+    [Fact]
+    public void SerializerMetadataCache_CachesCommonCustomProperties_NamesAndDataPointMetadata()
+    {
+        string[] names = SerializerMetadataCache.CommonCustomPropertyNames;
+        PropertySerializationInfo[] props = SerializerMetadataCache.DataPointCommonCustomProperties;
+        Assert.Equal(names.Length, props.Length);
+
+        foreach (CommonCustomProperties value in Enum.GetValues<CommonCustomProperties>())
+        {
+            int idx = (int)value;
+            Assert.Equal(value.ToString(), names[idx]);
+        }
+
+        PropertySerializationInfo colorProp = props[(int)CommonCustomProperties.Color];
+        Assert.NotNull(colorProp);
+        Assert.Equal(nameof(DataPoint.Color), colorProp.Name);
+        Assert.Equal(FastXmlValueKind.Color, colorProp.FastValueKind);
+
+        PropertySerializationInfo labelProp = props[(int)CommonCustomProperties.Label];
+        Assert.NotNull(labelProp);
+        Assert.Equal(nameof(DataPoint.Label), labelProp.Name);
+        Assert.Equal(FastXmlValueKind.String, labelProp.FastValueKind);
     }
 }

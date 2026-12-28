@@ -13,6 +13,7 @@ using System.ComponentModel;
 using System.Drawing;
 using System.Globalization;
 using System.Reflection;
+using System.Text;
 using System.Windows.Forms.DataVisualization.Charting.ChartTypes;
 using System.Windows.Forms.DataVisualization.Charting.Data;
 
@@ -444,14 +445,13 @@ internal sealed class DoubleArrayConverter : ArrayConverter
     /// <returns>Converted object.</returns>
     public override object ConvertFrom(ITypeDescriptorContext context, CultureInfo culture, object value)
     {
-        object result = null;
         bool convertFromDate = false;
 
         // Try to check if value type is date
-        if (context != null && context.Instance != null)
+        if (context is not null && context.Instance is not null)
         {
             DataPoint dataPoint = (DataPoint)context.Instance;
-            if (dataPoint.series != null && dataPoint.series.IsYValueDateTime())
+            if (dataPoint.series is not null && dataPoint.series.IsYValueDateTime())
             {
                 convertFromDate = true;
             }
@@ -460,36 +460,44 @@ internal sealed class DoubleArrayConverter : ArrayConverter
         // Can convert from string where each array element is separated by comma
         if (value is string stringValue)
         {
-            string[] values = stringValue.Split(',');
-            double[] array = new double[values.Length];
-            for (int index = 0; index < values.Length; index++)
+            ReadOnlySpan<char> remaining = stringValue.AsSpan();
+            int count = 1;
+            for (int i = 0; i < remaining.Length; i++)
             {
-                // Try to convert from date-time string format
-                if (convertFromDate)
+                if (remaining[i] == ',')
                 {
-                    if (DateTime.TryParse(values[index], CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTime valueAsDate))
-                    {
-                        result = valueAsDate;
-                    }
-                    else if (DateTime.TryParse(values[index], CultureInfo.CurrentCulture, DateTimeStyles.None, out valueAsDate))
-                    {
-                        result = valueAsDate;
-                    }
-                    else
-                    {
-                        result = null;
-                    }
+                    count++;
                 }
+            }
 
-                // Save converted value in the array
-                if (result != null)
+            double[] array = new double[count];
+            for (int index = 0; index < count; index++)
+            {
+                int commaIndex = remaining.IndexOf(',');
+                ReadOnlySpan<char> token;
+                if (commaIndex >= 0)
                 {
-                    array[index] = (double)result;
+                    token = remaining[..commaIndex];
+                    remaining = remaining[(commaIndex + 1)..];
                 }
                 else
                 {
-                    array[index] = CommonElements.ParseDouble(values[index]);
+                    token = remaining;
+                    remaining = [];
                 }
+
+                // Try to convert from date-time string format
+                if (convertFromDate)
+                {
+                    if (DateTime.TryParse(token, CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTime valueAsDate) ||
+                        DateTime.TryParse(token, CultureInfo.CurrentCulture, DateTimeStyles.None, out valueAsDate))
+                    {
+                        array[index] = valueAsDate.ToOADate();
+                        continue;
+                    }
+                }
+
+                array[index] = CommonElements.ParseDouble(token);
             }
 
             return array;
@@ -512,38 +520,113 @@ internal sealed class DoubleArrayConverter : ArrayConverter
         bool convertToDate = false;
 
         // Check if we should convert to date string format
-        if (context != null && context.Instance != null)
+        if (context is not null && context.Instance is not null)
         {
             DataPoint dataPoint = (DataPoint)context.Instance;
-            if (dataPoint.series != null && dataPoint.series.IsYValueDateTime())
+            if (dataPoint.series is not null && dataPoint.series.IsYValueDateTime())
             {
                 convertToDate = true;
             }
         }
 
-
         if (destinationType == typeof(string))
         {
             double[] array = (double[])value;
-            string result = string.Empty;
-
-            foreach (double d in array)
+            if (array is null || array.Length == 0)
             {
-                if (convertToDate)
+                return string.Empty;
+            }
+
+            if (!convertToDate)
+            {
+                if (array.Length == 1)
                 {
-                    result += DateTime.FromOADate(d).ToString("g", CultureInfo.InvariantCulture) + ",";
+                    return array[0].ToString(CultureInfo.InvariantCulture);
+                }
+
+                return FormatDoubleArray(array);
+            }
+
+            StringBuilder dateBuilder = new(array.Length * 20);
+            Span<char> dateBuf = stackalloc char[64];
+            for (int i = 0; i < array.Length; i++)
+            {
+                if (i > 0)
+                {
+                    dateBuilder.Append(',');
+                }
+
+                DateTime dt = DateTime.FromOADate(array[i]);
+                if (dt.TryFormat(dateBuf, out int written, "g", CultureInfo.InvariantCulture))
+                {
+                    dateBuilder.Append(dateBuf[..written]);
                 }
                 else
                 {
-                    result += d.ToString(CultureInfo.InvariantCulture) + ",";
+                    dateBuilder.Append(dt.ToString("g", CultureInfo.InvariantCulture));
                 }
             }
 
-            return result.TrimEnd(',');
+            return dateBuilder.ToString();
         }
 
-
         return base.ConvertTo(context, culture, value, destinationType);
+    }
+
+    /// <summary>
+    /// Formats an array of <see cref="double" /> values as a comma-separated invariant string.
+    /// </summary>
+    /// <param name="array">Values to format.</param>
+    /// <returns>Comma-separated invariant representation.</returns>
+    internal static string FormatDoubleArray(double[] array)
+    {
+        Span<char> stackBuf = stackalloc char[256];
+        int pos = 0;
+        StringBuilder overflow = null;
+
+        for (int i = 0; i < array.Length; i++)
+        {
+            if (i > 0)
+            {
+                if (overflow is not null)
+                {
+                    overflow.Append(',');
+                }
+                else if (pos < stackBuf.Length)
+                {
+                    stackBuf[pos++] = ',';
+                }
+                else
+                {
+                    overflow = new StringBuilder(stackBuf.Length * 2);
+                    overflow.Append(stackBuf[..pos]);
+                    overflow.Append(',');
+                }
+            }
+
+            if (overflow is null)
+            {
+                if (array[i].TryFormat(stackBuf[pos..], out int written, default, CultureInfo.InvariantCulture))
+                {
+                    pos += written;
+                    continue;
+                }
+
+                overflow = new StringBuilder(Math.Max(stackBuf.Length * 2, array.Length * 16));
+                overflow.Append(stackBuf[..pos]);
+            }
+
+            if (array[i].TryFormat(stackBuf, out int singleWritten, default, CultureInfo.InvariantCulture))
+            {
+                overflow.Append(stackBuf[..singleWritten]);
+            }
+            else
+            {
+                overflow.Append(array[i].ToString(CultureInfo.InvariantCulture));
+            }
+        }
+
+        return overflow is not null ? overflow.ToString() : new string(stackBuf[..pos]);
     }
 
     #endregion
@@ -734,6 +817,8 @@ internal sealed class ColorArrayConverter : TypeConverter
         return base.ConvertFrom(context, culture, value);
     }
 
+    private static readonly ColorConverter s_colorConverter = new();
+
     /// <summary>
     /// Converts array of colors into string.
     /// </summary>
@@ -741,24 +826,70 @@ internal sealed class ColorArrayConverter : TypeConverter
     /// <returns>Result string.</returns>
     public static string ColorArrayToString(Color[] colors)
     {
-        if (colors != null && colors.GetLength(0) > 0)
+        if (colors is not null && colors.Length > 0)
         {
-            ColorConverter colorConverter = new ColorConverter();
-            string result = string.Empty;
-            foreach (Color color in colors)
+            StringBuilder sb = new(colors.Length * 16);
+            Span<char> argbBuf = stackalloc char[24];
+            for (int i = 0; i < colors.Length; i++)
             {
-                if (result.Length > 0)
+                if (sb.Length > 0)
                 {
-                    result += "; ";
+                    sb.Append("; ");
                 }
 
-                result += colorConverter.ConvertToInvariantString(color);
+                Color color = colors[i];
+                if (color.IsEmpty)
+                {
+                    continue;
+                }
+
+                if (color.IsNamedColor)
+                {
+                    sb.Append(color.Name);
+                }
+                else
+                {
+                    int written = FormatArgbColor(color, argbBuf);
+                    sb.Append(argbBuf[..written]);
+                }
             }
 
-            return result;
+            return sb.ToString();
         }
 
         return string.Empty;
+    }
+
+    /// <summary>
+    /// Formats a non-named <see cref="Color" /> as <c>"R, G, B"</c> or <c>"A, R, G, B"</c> into the destination span.
+    /// </summary>
+    /// <param name="color">Color to format.</param>
+    /// <param name="destination">Destination buffer with at least 20 characters.</param>
+    /// <returns>Number of characters written.</returns>
+    internal static int FormatArgbColor(Color color, Span<char> destination)
+    {
+        int pos = 0;
+        if (color.A != 255)
+        {
+            color.A.TryFormat(destination[pos..], out int w, default, CultureInfo.InvariantCulture);
+            pos += w;
+            destination[pos++] = ',';
+            destination[pos++] = ' ';
+        }
+
+        color.R.TryFormat(destination[pos..], out int wr, default, CultureInfo.InvariantCulture);
+        pos += wr;
+        destination[pos++] = ',';
+        destination[pos++] = ' ';
+
+        color.G.TryFormat(destination[pos..], out int wg, default, CultureInfo.InvariantCulture);
+        pos += wg;
+        destination[pos++] = ',';
+        destination[pos++] = ' ';
+
+        color.B.TryFormat(destination[pos..], out int wb, default, CultureInfo.InvariantCulture);
+        pos += wb;
+        return pos;
     }
 
     /// <summary>
@@ -768,20 +899,103 @@ internal sealed class ColorArrayConverter : TypeConverter
     /// <returns>Array of colors.</returns>
     public static Color[] StringToColorArray(string colorNames)
     {
-        ColorConverter colorConverter = new ColorConverter();
-        Color[] array = Array.Empty<Color>();
-        if (colorNames.Length > 0)
+        if (string.IsNullOrEmpty(colorNames))
         {
-            string[] colorValues = colorNames.Split(';');
-            array = new Color[colorValues.Length];
-            int index = 0;
-            foreach (string str in colorValues)
+            return [];
+        }
+
+        ReadOnlySpan<char> remaining = colorNames.AsSpan();
+        int count = 1;
+        for (int i = 0; i < remaining.Length; i++)
+        {
+            if (remaining[i] == ';')
             {
-                array[index++] = (Color)colorConverter.ConvertFromInvariantString(str);
+                count++;
+            }
+        }
+
+        Color[] array = new Color[count];
+        for (int index = 0; index < count; index++)
+        {
+            int semiIndex = remaining.IndexOf(';');
+            ReadOnlySpan<char> token;
+            if (semiIndex >= 0)
+            {
+                token = remaining[..semiIndex];
+                remaining = remaining[(semiIndex + 1)..];
+            }
+            else
+            {
+                token = remaining;
+                remaining = [];
+            }
+
+            if (TryParseArgbColor(token, out Color parsed))
+            {
+                array[index] = parsed;
+            }
+            else
+            {
+                array[index] = (Color)s_colorConverter.ConvertFromInvariantString(token.ToString());
             }
         }
 
         return array;
+    }
+
+    /// <summary>
+    /// Attempts to parse an <c>"R, G, B"</c> or <c>"A, R, G, B"</c> color span without string allocations.
+    /// </summary>
+    private static bool TryParseArgbColor(ReadOnlySpan<char> token, out Color color)
+    {
+        ReadOnlySpan<char> trimmed = token.Trim();
+        int c1 = trimmed.IndexOf(',');
+        if (c1 < 0)
+        {
+            color = default;
+            return false;
+        }
+
+        ReadOnlySpan<char> p1 = trimmed[..c1].Trim();
+        ReadOnlySpan<char> rest = trimmed[(c1 + 1)..];
+        int c2 = rest.IndexOf(',');
+        if (c2 < 0)
+        {
+            color = default;
+            return false;
+        }
+
+        ReadOnlySpan<char> p2 = rest[..c2].Trim();
+        rest = rest[(c2 + 1)..];
+        int c3 = rest.IndexOf(',');
+        if (c3 < 0)
+        {
+            if (byte.TryParse(p1, NumberStyles.Integer, CultureInfo.InvariantCulture, out byte r) &&
+                byte.TryParse(p2, NumberStyles.Integer, CultureInfo.InvariantCulture, out byte g) &&
+                byte.TryParse(rest.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out byte b))
+            {
+                color = Color.FromArgb(r, g, b);
+                return true;
+            }
+
+            color = default;
+            return false;
+        }
+
+        ReadOnlySpan<char> p3 = rest[..c3].Trim();
+        ReadOnlySpan<char> p4 = rest[(c3 + 1)..].Trim();
+        if (p4.IndexOf(',') < 0 &&
+            byte.TryParse(p1, NumberStyles.Integer, CultureInfo.InvariantCulture, out byte a) &&
+            byte.TryParse(p2, NumberStyles.Integer, CultureInfo.InvariantCulture, out byte r2) &&
+            byte.TryParse(p3, NumberStyles.Integer, CultureInfo.InvariantCulture, out byte g2) &&
+            byte.TryParse(p4, NumberStyles.Integer, CultureInfo.InvariantCulture, out byte b2))
+        {
+            color = Color.FromArgb(a, r2, g2, b2);
+            return true;
+        }
+
+        color = default;
+        return false;
     }
 
     #endregion
